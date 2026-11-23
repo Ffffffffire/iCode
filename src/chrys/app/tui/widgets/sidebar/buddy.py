@@ -27,6 +27,7 @@ from chrys.app.features.buddy.portrait import (
 from chrys.app.tui.buddy_messages import BUDDY_TITLE
 from chrys.app.tui.buddy_reply import PetReplyFlow
 from chrys.app.tui.i18n import render_str
+from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
 from chrys.app.tui.widgets.sidebar.buddy_memory import MEMORY_NOTICE, BuddyMemoryCard
 from chrys.app.tui.widgets.sidebar.empty_state import SidebarEmptyStateLabel
@@ -186,6 +187,8 @@ class BuddyPanel(Widget):
         self.buddy = current_buddy()
 
     def update_memory(self, snapshot: MemorySnapshot, session_id: str, workspace: str, *, announce: bool) -> None:
+        if not composed_live(self):
+            return
         title = self.query_one(BuddyMemoryCard).update_memory(snapshot, session_id, workspace, announce=announce)
         if title:
             self.reload()
@@ -223,13 +226,13 @@ class BuddyPanel(Widget):
 
     def refresh_localization(self) -> None:
         """Retranslate the visible empty, level, and interaction status chrome."""
-        if self.is_mounted:
+        if self.is_mounted and composed_live(self):
             self._show(".buddy-empty", Text(self._render_message(_BUDDY_EMPTY.bind())))
             self.query_one(BuddyMemoryCard).refresh_localization()
             self._redraw()
 
     def watch_buddy(self, _buddy: Buddy | None) -> None:
-        if self.is_mounted:
+        if self.is_mounted and composed_live(self):
             self._redraw()
             self._sync_timers()
 

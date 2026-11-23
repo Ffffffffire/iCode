@@ -17,6 +17,7 @@ from chrys.app.tui.screens.main.suggestions import SuggestionCallbacks, Suggesti
 from chrys.app.tui.screens.main.view_adapter import MainScreenViewAdapter
 from chrys.app.tui.widgets.sidebar.buddy import BuddyPanel
 from chrys.foundation.events.bus import EventBus
+from chrys.foundation.models.personal_memory import MemorySnapshot
 from tests.support.buddies import HeldPetReply, HeldSaveFile, assert_reply_gate_open
 from tests.support.toasts import shown_toasts
 from tests.support.tui_helpers import discard_worker
@@ -262,6 +263,30 @@ async def test_closing_the_panel_stops_waiting_for_the_answer(monkeypatch: pytes
         assert task.cancelled()
         assert panel._replies.task is None
         assert_reply_gate_open()
+
+
+@pytest.mark.parametrize("update", ["count", "memory", "locale"])
+async def test_late_updates_leave_a_removing_buddy_panel_alone(update: str) -> None:
+    actions.hatch(Random(1))
+    removal: list[tuple[bool, bool]] = []
+
+    class ClosingPanel(BuddyPanel):
+        async def on_unmount(self) -> None:
+            removal.append((self.is_mounted, bool(self.children)))
+            if update == "count":
+                await self._count_pet()
+            elif update == "memory":
+                self.update_memory(MemorySnapshot(), "session", "", announce=False)
+            else:
+                self.refresh_localization()
+
+    async with App[None]().run_test(size=(42, 40)) as pilot:
+        panel = ClosingPanel()
+        await pilot.app.mount(panel)
+        await panel.remove()
+
+    assert removal == [(True, False)]
+    assert _pets() == int(update == "count")
 
 
 @pytest.mark.asyncio

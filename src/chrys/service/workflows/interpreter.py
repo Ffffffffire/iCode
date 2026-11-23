@@ -4,7 +4,7 @@
 
 The host file is compiled as a whole before any of it executes, so a too-old
 interpreter fails on syntax before it could report anything. The probe is a
-fixed one-liner in the lowest common syntax, run with ``-I -S`` so neither the
+fixed script in the lowest common syntax, run with ``-I -S`` so neither the
 user's site-packages nor environment variables take part, and it only prints
 the facts the floor check and the environment snapshot need.
 """
@@ -22,12 +22,39 @@ from chrys.service.workflows.protocol import PYTHON_FLOOR
 
 PROBE_TIMEOUT = 15.0  # seconds
 _RELEASE_DIGITS = re.compile(r"[0-9]+")
-PROBE_SOURCE = (
-    "import json,platform,sys;"
-    "sys.stdout.write(json.dumps({'python_version':platform.python_version(),"
-    "'implementation':platform.python_implementation(),'platform':sys.platform,"
-    "'machine':platform.machine(),'libc':platform.libc_ver()[0]}))"
-)
+PROBE_SOURCE = """
+import json
+import platform
+import sys
+
+if sys.platform == "win32":
+    # WMI can fail transiently and the calling process may lack PROCESSOR_*.
+    # The kernel reports the native host architecture even to an emulated interpreter.
+    try:
+        import ctypes
+        query_architecture = ctypes.windll.kernel32.IsWow64Process2
+    except (ImportError, AttributeError):  # Windows before 10 version 1709 or a minimal Python build
+        machine = platform.machine()
+    else:
+        process = ctypes.c_ushort()
+        native = ctypes.c_ushort()
+        if not query_architecture(ctypes.c_void_p(-1), ctypes.byref(process), ctypes.byref(native)):
+            raise ctypes.WinError()
+        names = {0x014C: "x86", 0x01C4: "ARM", 0x0200: "ia64", 0x8664: "AMD64", 0xAA64: "ARM64"}
+        machine = names.get(native.value, hex(native.value)) if native.value else ""
+    if not machine:
+        raise ValueError("Windows did not report its native processor architecture")
+else:
+    machine = platform.machine()
+
+sys.stdout.write(json.dumps({
+    "python_version": platform.python_version(),
+    "implementation": platform.python_implementation(),
+    "platform": sys.platform,
+    "machine": machine,
+    "libc": platform.libc_ver()[0],
+}))
+"""
 
 
 class InterpreterError(RuntimeError):

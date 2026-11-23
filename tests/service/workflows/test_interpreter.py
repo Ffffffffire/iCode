@@ -12,6 +12,7 @@ from pathlib import Path
 import psutil
 import pytest
 
+from chrys.foundation.platform import get_platform
 from chrys.service.workflows import interpreter as probe_module
 from chrys.service.workflows.interpreter import InterpreterError, InterpreterProbe, probe_interpreter
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
@@ -22,7 +23,41 @@ async def test_probe_reports_the_running_interpreter() -> None:
     assert probe.version_tuple == tuple(sys.version_info[:3])
     assert probe.implementation == sys.implementation.name.capitalize().replace("Cpython", "CPython")
     assert probe.platform == sys.platform
-    assert (probe.machine, probe.libc) == (platform.machine(), platform.libc_ver()[0])
+    assert probe.libc == platform.libc_ver()[0]
+    expected_machine = platform.machine()
+    if expected_machine or not get_platform().is_windows:
+        assert probe.machine == expected_machine
+
+
+@pytest.mark.skipif(
+    not get_platform().is_windows or sys.getwindowsversion().build < 16299,
+    reason="native process architecture API on Windows 10 version 1709 or later",
+)
+async def test_windows_machine_survives_unavailable_wmi(monkeypatch: pytest.MonkeyPatch) -> None:
+    baseline = await probe_interpreter(sys.executable)
+    monkeypatch.delenv("PROCESSOR_ARCHITECTURE", raising=False)
+    monkeypatch.delenv("PROCESSOR_ARCHITEW6432", raising=False)
+    unavailable_wmi = """import platform
+def unavailable(*args):
+    raise OSError("WMI unavailable")
+platform._wmi_query = unavailable
+"""
+    monkeypatch.setattr(probe_module, "PROBE_SOURCE", unavailable_wmi + probe_module.PROBE_SOURCE)
+    without_wmi = await probe_interpreter(sys.executable)
+    assert without_wmi.machine
+    assert without_wmi == baseline
+
+
+@pytest.mark.skipif(not get_platform().is_windows, reason="legacy Windows architecture discovery")
+@pytest.mark.parametrize("reported", ["ARM64", ""])
+async def test_windows_probe_without_the_native_api(monkeypatch: pytest.MonkeyPatch, reported: str) -> None:
+    legacy = f"import ctypes, platform\nctypes.windll.kernel32 = object()\nplatform.machine = lambda: {reported!r}\n"
+    monkeypatch.setattr(probe_module, "PROBE_SOURCE", legacy + probe_module.PROBE_SOURCE)
+    if reported:
+        assert (await probe_interpreter(sys.executable)).machine == reported
+    else:
+        with pytest.raises(InterpreterError, match="Windows did not report its native processor architecture"):
+            await probe_interpreter(sys.executable)
 
 
 @pytest.mark.parametrize(

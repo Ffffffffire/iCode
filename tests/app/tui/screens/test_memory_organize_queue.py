@@ -370,7 +370,7 @@ async def test_scope_filters_never_leak_another_projects_private_memory(tmp_path
         scope = screen.query_one("#memory-scope-filter", Select)
         scope.value = "personal"
         await wait_for(lambda: set(_ids(screen)) == set(personal_ids), pilot=pilot, description="personal scope")
-        scope.value = "project"
+        scope.value = "workdir"
         await wait_for(lambda: set(_ids(screen)) == set(project_ids), pilot=pilot, description="project scope")
         scope.value = "all"
         await wait_for(

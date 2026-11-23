@@ -3,5 +3,6 @@
 """Personal memory management and current-task recall."""
 
 from .indicator import PersonalMemoryIndicator
+from .messages import CONSENT_EMPTY
 
-__all__ = ["PersonalMemoryIndicator"]
+__all__ = ["CONSENT_EMPTY", "PersonalMemoryIndicator"]

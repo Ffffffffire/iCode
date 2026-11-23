@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -97,15 +98,23 @@ async def test_real_tool_results_keep_their_delivery_identity_and_withdraw_betwe
     assert len([e for e in store.history() if e.action == "provided"]) == 1
 
 
-async def test_superseded_inspection_and_unrelated_result_with_the_same_id_keep_their_exchanges(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stored_scope", ["workdir", "project"])
+async def test_superseded_inspection_and_unrelated_result_with_the_same_id_keep_their_exchanges(
+    tmp_path: Path, stored_scope: str
+) -> None:
     store = PersonalMemoryStore(tmp_path / "memory.json")
-    entry = store.save(MemoryDraft("Cache", "Read original manifest", "stale cache"), MemorySource())
+    entry = store.save(
+        MemoryDraft("Cache", "Read original manifest", "stale cache", workspace=str(tmp_path)), MemorySource()
+    )
     runtime = PersonalMemoryRuntime(bus=EventBus(), session_id="one", workspace=str(tmp_path), store=store)
     reminder = SystemReminderMiddleware(personal_memory=runtime)
     reminder.prepare_turn()
     user = Message("user", ["Inspect the entry before editing it"])
     await enrich_call(reminder, [user])
-    payload = await runtime.recall_memory(entry.id, for_update=True, view="full")
+    inspection = json.loads(await runtime.recall_memory(entry.id, for_update=True, view="full"))
+    assert inspection["memories"][0]["scope"] == "workdir"
+    inspection["memories"][0]["scope"] = stored_scope
+    payload = json.dumps(inspection, ensure_ascii=False)
     assert entry.draft.content in payload and not store.load().recalls[0].provided
     result = Message("tool", [Content.from_function_result("reused", result=payload)])
     unrelated = Message("tool", [Content.from_function_result("reused", result="keep this tool output")])
@@ -116,6 +125,8 @@ async def test_superseded_inspection_and_unrelated_result_with_the_same_id_keep_
         Message("assistant", [Content.from_function_call("reused", "read_file")]),
         unrelated,
     ]
+    current = await enrich_call(reminder, messages)
+    assert current[2].contents[0].result == payload
     store.forget(entry.id, entry.revision)
     request = await enrich_call(reminder, messages)
     assert entry.draft.content not in str(request[2].contents[0].result)

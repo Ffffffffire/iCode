@@ -14,7 +14,7 @@ Keep information that can change a future judgment or action in a recognizable s
 | “When this project's report stays stale, inspect the persisted artifact version first” | A lesson for this project only |
 | “Use one text-only slide for this presentation” | A temporary task requirement, not automatically a lasting preference |
 
-Project-scoped entries belong to your private library. Saying “for this project only” keeps a new memory in the current workspace. To change an existing entry’s scope, use the library editor. One failure must not become a permanent judgment about you or an approach.
+Entries saved for a single workspace belong to your private library. Saying “for this project only” keeps a new memory in the current workspace. To change an existing entry’s scope, use the library editor. One failure must not become a permanent judgment about you or an approach.
 
 You can ask the agent to study the built-in agent profiles, document its analysis, and add the reusable method to your personal memory. The document holds the full analysis. A memory keeps a reusable rule, the situation where it applies, and a concrete example or check. The details show a quotation from the analysis or material read so you can verify the evidence.
 
@@ -111,7 +111,7 @@ With preference capture enabled, a clear lasting change such as “use moderate 
 
 When you clearly say that an experience no longer applies or a lasting goal is complete, the agent can pause the entry and record your words. Its content and history remain available in `/memory`, where you can restore it. A one-task exception, age or infrequent recall does not automatically retire a memory. Applicability still needs contextual judgment; mistaken interpretations can be corrected or paused.
 
-Judgment can still be wrong. After a save notice, inspect the actual content, personal or project scope, source and revision in `/memory`.
+After a save notice, use `/memory` to check the content, source, revision and whether the entry applies across workspaces or only in the current one.
 
 If a save attempt is rejected, the footer shows **Memory · Not saved**. Hover for the attempted title and a short explanation; the tool result retains the detailed reason. Repeated failures for the same title and reason in one turn do not repeat the notice. A successful save clears it. Quoted evidence can come from any still-visible message, including an earlier preference followed by a later save request. Already-compressed original text is not reconstructed or guessed.
 
@@ -207,7 +207,7 @@ Memories you explicitly skipped in three distinct turns remain active and appear
 
 **To organize** is the only review queue. It lists non-archived memories that need organizing for one of four reasons: similar content in the same type and scope (ignoring case, full-width forms and spacing), a changed or paused source, repeated **Skip this turn** feedback on the current version, or an entry marked for review. A memory with several reasons appears once, and its details list every reason. Similar-content details name each member of the group by title or ID, including members hidden by the current filters, and never name another workspace. Age, rare recall, silence, being provided, an agent-side skip, candidate status alone, a weekly summary group and a hidden filter are not reasons.
 
-The view follows the current workspace, personal or project scope, type, topic and search filters. Reasons are computed from the whole library, so a filter hides rows without erasing their reason. Mark rows as usual, up to 25 at a time. A mark stays only while its row is visible in the queue with the same version: a filter change, refresh or version change drops it, and restoring a filter does not bring it back. Browsing, filtering and selecting never write to the library, and switching tabs still clears the marks.
+The view follows the current workspace and the scope, type, topic and search filters. Reasons are computed from the whole library, so a filter hides rows without erasing their reason. Mark rows as usual, up to 25 at a time. A mark stays only while its row is visible in the queue with the same version: a filter change, refresh or version change drops it, and restoring a filter does not bring it back. Browsing, filtering and selecting never write to the library, and switching tabs still clears the marks.
 
 Use **Review together** to put the selected IDs and versions in the composer; press Enter to send. With no selection but a topic filter or search text, the request carries only that context and no IDs. With neither, the view asks you to select something first and keeps the panel open. A draft that cannot be replaced keeps the panel, the draft and the selection. The agent proposes a synthesis or merge, and merging or pausing still needs your confirmation.
 

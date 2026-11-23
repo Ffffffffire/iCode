@@ -275,7 +275,7 @@ class PersonalMemoryScreen(BaseDialog[None]):
             for value, label in (
                 ("current", m.SCOPES),
                 ("personal", m.PERSONAL),
-                ("project", m.PROJECT),
+                ("workdir", m.PROJECT),
                 ("all", m.ALL_SCOPES),
             )
         ]
@@ -456,7 +456,7 @@ class PersonalMemoryScreen(BaseDialog[None]):
             return True
         if scope == "personal":
             return not entry.draft.workspace
-        if scope == "project":
+        if scope == "workdir":
             return bool(entry.draft.workspace) and self._in_workspace(entry)
         return self._in_workspace(entry)
 

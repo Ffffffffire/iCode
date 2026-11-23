@@ -303,7 +303,7 @@ def render_memory(memory: PersonalMemory, terms: tuple[str, ...] = ()) -> str:
             "memory": draft.content,
             "when_to_use": draft.when_to_use,
             "reconsider_when": draft.reconsider_when,
-            "scope": "project" if draft.workspace else "personal",
+            "scope": "workdir" if draft.workspace else "personal",
             "source": asdict(memory.source),
             "retired_by": asdict(memory.retired_by) if memory.retired_by else None,
             "matched_terms": terms,

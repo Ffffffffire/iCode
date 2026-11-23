@@ -90,7 +90,7 @@ from chrys.app.tui.screens.main.view_adapter import MainScreenViewAdapter
 from chrys.app.tui.screens.main.workflow_controller import WorkflowController
 from chrys.app.tui.screens.main.workspace_actions import WorkspaceCallbacks, WorkspaceController
 from chrys.app.tui.screens.main.workspace_branch import WorkspaceBranchController
-from chrys.app.tui.screens.personal_memory import PersonalMemoryIndicator
+from chrys.app.tui.screens.personal_memory import CONSENT_EMPTY, PersonalMemoryIndicator
 from chrys.app.tui.screens.settings import GENERAL_TAB_ID
 from chrys.app.tui.support.gc_freeze import (
     GcFreezeBlockReason,
@@ -2579,8 +2579,6 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     def action_memory_consent(self, consent_id: str, *, accept: bool) -> None:
         """Answer one proposal or the batch displayed in the current chat."""
-        from chrys.app.tui.screens.personal_memory.messages import CONSENT_EMPTY
-
         session_id = self.chat_session_id
         targets = (consent_id,) if consent_id else self.query_one(PersonalMemoryIndicator).consent_ids(session_id)
         if not targets:

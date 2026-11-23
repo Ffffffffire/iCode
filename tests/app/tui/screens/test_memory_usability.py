@@ -93,7 +93,7 @@ async def test_related_entry_opens_across_scope_with_all_tab_already_selected(tm
         screen = PersonalMemoryScreen(bus=bus, workspace=str(tmp_path), session_id="s", initial_view="all")
         app.push_screen(screen)
         await wait_for(lambda: screen._loaded, pilot=pilot)
-        screen.query_one("#memory-scope-filter", Select).value = "project"
+        screen.query_one("#memory-scope-filter", Select).value = "workdir"
         await wait_for(
             lambda: (
                 screen._selected_id == project.id and screen.query_one("#memory-list", OptionList).option_count == 1

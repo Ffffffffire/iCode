@@ -475,7 +475,7 @@ def _assert_screen_waits_require_a_mounted_screen(sources: Mapping[Path, str]) -
                     for check, checked in _unmounted_screen_type_checks(body):
                         screen = ast.unparse(checked)
                         violation = (
-                            f"{path}:{check.lineno}: a wait met by {screen}'s type can return before that screen "
+                            f"{path.as_posix()}:{check.lineno}: a wait met by {screen}'s type can return before that screen "
                             f"composes; require {screen}.is_mounted in the same predicate"
                         )
                         if violation not in violations:

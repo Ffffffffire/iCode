@@ -2,10 +2,8 @@
 
 """Summarize what the memory tools did, from trajectory rows.
 
-Every memory tool call records one ``memory.*`` event (see
-``chrys.foundation.trajectory.event_types``): committed saves, rejected saves with
-their code, served recalls with entry and character counts, and consent outcomes.
-Nothing else carries those facts, so this script reads them back per session.
+The memory trajectory records proposal decisions, served recalls with entry and
+character counts, and the later outcome of a human consent request.
 
 Usage::
 
@@ -13,11 +11,10 @@ Usage::
     uv run python scripts/memory_traffic_report.py --session <id>     # one session
     uv run python scripts/memory_traffic_report.py --json             # machine-readable
 
-The propose failure rate is ``rejected / (rejected + committed)``: both sides are
-propose calls that reached the store, so the ratio answers "how often does a write
-attempt get refused". A rejection with code ``memory_consent_invalid`` is a
-near-miss worth reading on its own, and a high share of ``recall_served`` rows per
-committed save means the agent is inspecting the library often between writes.
+The refusal rate counts recorded proposal decisions. A direct commit, rejection
+or request for consent each counts once. A later confirmation completes the
+original proposal. Older logs may omit consent requests. The recall view splits
+write inspections from advice lookups.
 """
 
 from __future__ import annotations
@@ -50,11 +47,12 @@ class TrafficReport:
     consent_confirmed: int = 0
     consent_declined: int = 0
     consent_asked: int = 0
+    consent_commits: int = 0
     unchanged: int = 0
 
     @property
     def propose_attempts(self) -> int:
-        return self.committed + self.rejected
+        return self.committed - self.consent_commits + self.rejected + self.consent_asked
 
     @property
     def failure_rate(self) -> float:
@@ -63,7 +61,7 @@ class TrafficReport:
 
     @property
     def recalls_per_commit(self) -> float:
-        """How many library inspections each committed save took, as a ratio."""
+        """Served recalls and inspections per committed save."""
         return self.recalls / self.committed if self.committed else 0.0
 
 
@@ -82,6 +80,8 @@ def summarize(sessions: Iterable[Iterable[Mapping[str, Any]]]) -> TrafficReport:
                 report.committed += 1
                 if payload.get("outcome") == "unchanged":
                     report.unchanged += 1
+                elif payload.get("outcome") == "consent":
+                    report.consent_commits += 1
             elif event_type == "memory.save.rejected":
                 report.rejected += 1
                 code = str(payload.get("code") or "unknown")
@@ -97,7 +97,7 @@ def summarize(sessions: Iterable[Iterable[Mapping[str, Any]]]) -> TrafficReport:
             elif event_type == "memory.consent.resolved":
                 if payload.get("outcome") == CONSENT_DECLINED:
                     report.consent_declined += 1
-                else:
+                elif payload.get("outcome") == CONSENT_CONFIRMED:
                     report.consent_confirmed += 1
     return report
 
@@ -138,7 +138,7 @@ def render(report: TrafficReport) -> str:
         f"sessions: {report.sessions}   memory events: {report.events}",
         (
             f"writes: {report.committed} committed ({report.unchanged} unchanged), {report.rejected} rejected"
-            f"   failure rate: {report.failure_rate:.1%}"
+            f"   rejected / {report.propose_attempts} proposal decisions: {report.failure_rate:.1%}"
         ),
     ]
     if report.rejections:
@@ -173,7 +173,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"No sessions under {sessions_root}", file=sys.stderr)
         return 1
     report = summarize(session_events(directory) for directory in directories)
-    print(json.dumps(asdict(report), ensure_ascii=False, indent=2) if args.json else render(report))
+    if args.json:
+        fields = {**asdict(report), "propose_attempts": report.propose_attempts, "failure_rate": report.failure_rate}
+        print(json.dumps(fields, ensure_ascii=False, indent=2))
+    else:
+        print(render(report))
     return 0
 
 

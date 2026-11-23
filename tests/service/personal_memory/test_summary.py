@@ -215,6 +215,13 @@ async def test_summary_cannot_overwrite_active_memory_or_save_project_only_fact(
     assert store.load().entries == (old,)
 
 
+async def test_short_summary_excerpt_cannot_widen_the_users_project_scope(tmp_path: Path) -> None:
+    bridge, store, _ = await _setup(tmp_path)
+    original = _message(f"For this project only: {_QUOTE}")
+    await bridge.prepare(_summary(scope="personal"), [original]).committed()
+    assert store.load().entries == ()
+
+
 async def test_cancelled_generation_does_not_write(tmp_path: Path) -> None:
     bridge, store, _ = await _setup(tmp_path)
 

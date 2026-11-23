@@ -508,7 +508,7 @@ class PersonalMemoryScreen(BaseDialog[None]):
         view = self.current_view
         query = self.query_one("#memory-search", EnhancedInput).value.casefold().strip()
         recall = next((item for item in reversed(self.snapshot.recalls) if item.session_id == self._session_id), None)
-        recalled_ids = {match.memory_id for match in recall.matches} if recall else set()
+        recalled_ids = {match.memory_id for match in recall.provided} if recall else set()
         kind = self.query_one("#memory-kind-filter", Select).value
         scope = str(self.query_one("#memory-scope-filter", Select).value)
         topic = self.query_one("#memory-topic-filter", Select).value
@@ -808,7 +808,7 @@ class PersonalMemoryScreen(BaseDialog[None]):
                 + Text(sanitize_legacy_block(entry.retired_by.quote))
             )
         recall = next((item for item in reversed(self.snapshot.recalls) if item.session_id == self._session_id), None)
-        match = next((item for item in recall.matches if item.memory_id == entry.id), None) if recall else None
+        match = next((item for item in recall.provided if item.memory_id == entry.id), None) if recall else None
         self.query_one("#memory-feedback-actions").display = entry.state == "active"
         self.query_one("#memory-not-applicable", Button).disabled = (
             not match or match.revision != entry.revision or bool(recall and entry.id in recall.excluded_ids)

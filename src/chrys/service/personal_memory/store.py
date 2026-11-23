@@ -44,6 +44,7 @@ from chrys.foundation.util.lock import FileLock
 
 from . import activity, lifecycle
 from .retrieval import MemoryRetriever, continues_previous_task, decision_key, decision_terms, linked_to_decision
+from .titles import title_problem
 
 _log = logging.getLogger(__name__)
 
@@ -79,6 +80,12 @@ def _now() -> str:
 
 def workspace_key(workspace: str) -> str:
     return os.path.normcase(str(Path(workspace).resolve())) if workspace else ""
+
+
+def _previous_revisions(entry: PersonalMemory) -> tuple[MemoryRevision, ...]:
+    return (*entry.previous, MemoryRevision(entry.revision, entry.draft, entry.source, entry.updated_at))[
+        -MAX_REVISIONS:
+    ]
 
 
 def _recall_context_key(query: str, context: str, workspace: str, layer: str | None) -> str:
@@ -322,6 +329,7 @@ def _recall(item: dict) -> MemoryRecall:
                 tuple(m.get("routes", ())),
                 m.get("layer", "L1"),
                 m.get("context_key", ""),
+                m.get("delivered", True),
             )
             for m in item["matches"]
         ),
@@ -336,6 +344,7 @@ def _recall(item: dict) -> MemoryRecall:
         or type(m.revision) is not int
         or m.revision < 1
         or not isinstance(m.context_key, str)
+        or type(m.delivered) is not bool
         or (m.context_key and not re.fullmatch(r"[a-f0-9]{24}", m.context_key))
         for m in result.matches
     ):
@@ -597,7 +606,13 @@ class PersonalMemoryStore:
             original = {e.id: e for e in before.entries}
             for entry in after.entries:
                 old = original.get(entry.id)
-                if old and old.draft != entry.draft and entry.source.role == "user" and turn_id:
+                if (
+                    old
+                    and old.draft != entry.draft
+                    and entry.source.role == "user"
+                    and turn_id
+                    and replace(old.draft, title=entry.draft.title) != entry.draft
+                ):
                     after = lifecycle.record_feedback(
                         after, entry.id, entry.revision, "corrected", entry.source.session_id, turn_id
                     )
@@ -846,6 +861,23 @@ class PersonalMemoryStore:
                 pending.append(parent)
         return True
 
+    @classmethod
+    def advice_current(
+        cls, entry: PersonalMemory, entries: dict[str, PersonalMemory], *, automatic: bool, now: datetime
+    ) -> bool:
+        follow = entry.draft.follow_up
+        return (
+            (entry.state == "active" or (not automatic and entry.state == "stale"))
+            and cls.evidence_current(entry, entries)
+            and (
+                follow is None
+                or (
+                    follow.status not in ("completed", "cancelled")
+                    and not (follow.status == "snoozed" and datetime.fromisoformat(follow.remind_at) > now)
+                )
+            )
+        )
+
     def feedback(
         self,
         memory_id: str,
@@ -875,14 +907,14 @@ class PersonalMemoryStore:
             if outcome == "applied" and (
                 not receipt
                 or receipt.turn_id != actual_turn
-                or not any(m.memory_id == memory_id and m.revision == revision for m in receipt.matches)
+                or not any(m.memory_id == memory_id and m.revision == revision for m in receipt.provided)
             ):
                 raise MemoryStoreError("Only a memory provided in this turn can be reported as applied.")
             if outcome == "not_applicable":
                 if (
                     receipt is None
                     or receipt.turn_id != actual_turn
-                    or not any(m.memory_id == memory_id and m.revision == revision for m in receipt.matches)
+                    or not any(m.memory_id == memory_id and m.revision == revision for m in receipt.provided)
                 ):
                     raise MemoryStoreError("There is no current-turn recall to exclude.")
                 revised = replace(receipt, excluded_ids=tuple(dict.fromkeys((*receipt.excluded_ids, memory_id))))
@@ -1220,11 +1252,6 @@ class PersonalMemoryStore:
                         code="memory_duplicate",
                     )
             now = _now()
-            previous = (
-                (*old.previous, MemoryRevision(old.revision, old.draft, old.source, old.updated_at))[-MAX_REVISIONS:]
-                if old
-                else ()
-            )
             saved = PersonalMemory(
                 id=old.id if old else uuid4().hex[:16],
                 revision=old.revision + 1 if old else 1,
@@ -1237,7 +1264,7 @@ class PersonalMemoryStore:
                 else ("candidate" if candidate else "active"),
                 created_at=old.created_at if old else now,
                 updated_at=now,
-                previous=previous,
+                previous=_previous_revisions(old) if old else (),
                 replaces_id=old.replaces_id if old else replaces_id,
                 replaces_revision=old.replaces_revision if old else replaces_revision,
                 retired_by=old.retired_by if old else None,
@@ -1262,6 +1289,52 @@ class PersonalMemoryStore:
         if saved is None:
             raise MemoryStoreError("The memory was not saved.")
         return saved
+
+    def rename(
+        self,
+        memory_id: str,
+        revision: int,
+        title: str,
+        *,
+        workspace: str,
+        project_only: bool,
+        session_id: str,
+        turn_id: str,
+    ) -> PersonalMemory:
+        """Rename the current in-scope version while retaining its state and source."""
+        problem = title_problem(title)
+        if problem:
+            raise MemoryStoreError(problem, code="memory_title_invalid")
+        title = title.strip()
+        scope = workspace_key(workspace)
+
+        def edit(state: MemorySnapshot) -> MemorySnapshot:
+            if state.mode == "off":
+                raise MemoryStoreError("Chat memory is disabled.", code="memory_disabled")
+            old = next((e for e in state.entries if e.id == memory_id and e.draft.workspace in ("", scope)), None)
+            if old is None:
+                raise MemoryStoreError(
+                    "Use recall_memory to find an entry in this workspace.", code="memory_target_missing"
+                )
+            if project_only and not old.draft.workspace:
+                raise MemoryStoreError(
+                    "The existing title applies across projects. Choose a project entry.", code="memory_scope_conflict"
+                )
+            if old.revision != revision:
+                raise MemoryStoreError(
+                    "Inspect the current revision before renaming this entry.", code="memory_revision_stale"
+                )
+            if old.draft.title == title:
+                return state
+            draft = replace(old.draft, title=title)
+            _check_active_overlap(state, draft, old.id, include_candidates=old.state == "candidate")
+            updated = replace(
+                old, draft=draft, revision=old.revision + 1, updated_at=_now(), previous=_previous_revisions(old)
+            )
+            return replace(state, entries=tuple(updated if item.id == old.id else item for item in state.entries))
+
+        state = self._update(edit, actor="agent", session_id=session_id, turn_id=turn_id)
+        return next(entry for entry in state.entries if entry.id == memory_id)
 
     def set_state(
         self,
@@ -1439,6 +1512,8 @@ class PersonalMemoryStore:
             )
 
         def edit(state: MemorySnapshot) -> MemorySnapshot:
+            if confirmation is not None and state.mode == "off":
+                raise MemoryStoreError("Chat memory is disabled.", code="memory_disabled")
             for memory_id, revision in references:
                 state = change(state, memory_id, revision)
             return state
@@ -1635,10 +1710,8 @@ class PersonalMemoryStore:
         now = datetime.now(UTC)
 
         def available(entry: PersonalMemory) -> bool:
-            follow = entry.draft.follow_up
             return (
-                (entry.state == "active" or (not automatic and entry.state == "stale"))
-                and entry.draft.workspace in ("", workspace)
+                entry.draft.workspace in ("", workspace)
                 and entry.id not in excluded
                 and not (
                     automatic
@@ -1646,14 +1719,7 @@ class PersonalMemoryStore:
                     and uses[entry.id].revision == entry.revision
                     and query_context in uses[entry.id].excluded_contexts
                 )
-                and self.evidence_current(entry, entries)
-                and (
-                    follow is None
-                    or (
-                        follow.status not in ("completed", "cancelled")
-                        and not (follow.status == "snoozed" and datetime.fromisoformat(follow.remind_at) > now)
-                    )
-                )
+                and self.advice_current(entry, entries, automatic=automatic, now=now)
             )
 
         # Hard eligibility precedes statistics, score admission and shortlist truncation.
@@ -1778,6 +1844,7 @@ class PersonalMemoryStore:
         novel_only: bool = False,
         receipt_query: str | None = None,
         delivered_versions: set[tuple[str, int]] | None = None,
+        defer_delivery: bool = False,
         alternatives: tuple[str, ...] = (),
         action_targets: tuple[str, ...] | None = None,
     ) -> tuple[tuple[PersonalMemory, MemoryMatch], ...]:
@@ -1790,7 +1857,10 @@ class PersonalMemoryStore:
                 {
                     (m.memory_id, m.revision)
                     for m in previous.matches
-                    if m.layer != "L2" or delivered_versions is None or (m.memory_id, m.revision) in delivered_versions
+                    if m.delivered
+                    and (
+                        m.layer != "L2" or delivered_versions is None or (m.memory_id, m.revision) in delivered_versions
+                    )
                 }
                 if novel_only and previous
                 else None
@@ -1905,6 +1975,9 @@ class PersonalMemoryStore:
             )
             bounded = []
             size = 0
+            previously_provided = (
+                {(m.memory_id, m.revision) for m in previous.provided} if same_turn and previous else set()
+            )
             for entry, match in selected:
                 length = len(render_memory(entry, match.terms))
                 charge = 0 if automatic and (entry.id, entry.revision) in supplied_versions else length
@@ -1912,7 +1985,14 @@ class PersonalMemoryStore:
                     continue
                 if entry.id not in supplied_ids and len(supplied_ids) >= MAX_TURN_RECALLED:
                     continue
-                bounded.append((entry, match))
+                bounded.append(
+                    (
+                        entry,
+                        replace(
+                            match, delivered=not defer_delivery or (entry.id, entry.revision) in previously_provided
+                        ),
+                    )
+                )
                 supplied_ids.add(entry.id)
                 size += charge
             if selected and not bounded and (not automatic or layer == "L2"):
@@ -1942,7 +2022,7 @@ class PersonalMemoryStore:
                 recalls=(*[item for item in current.recalls if item.session_id != session_id], recall)[-MAX_RECALLS:],
             )
             for entry, match in selected:
-                if not any(
+                if match.delivered and not any(
                     a.action == "provided"
                     and a.memory_id == entry.id
                     and a.revision == entry.revision
@@ -1966,3 +2046,31 @@ class PersonalMemoryStore:
 
         self._update_receipts(record_selection)
         return selected
+
+    def confirm_delivery(self, session_id: str, turn_id: str, versions: set[tuple[str, int]]) -> MemorySnapshot:
+        """Promote only reservations still belonging to this request, once across retries."""
+
+        def confirm(state: MemorySnapshot) -> MemorySnapshot:
+            recall = next((r for r in state.recalls if (r.session_id, r.turn_id) == (session_id, turn_id)), None)
+            if recall is None:
+                return state
+            matches = []
+            for match in recall.matches:
+                if not match.delivered and (match.memory_id, match.revision) in versions:
+                    match = replace(match, delivered=True)
+                    state = activity.record(
+                        state,
+                        "provided",
+                        memory_id=match.memory_id,
+                        revision=match.revision,
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        actor="system",
+                        detail=match.layer + ": " + ", ".join(match.routes),
+                    )
+                matches.append(match)
+            return replace(
+                state, recalls=tuple(replace(r, matches=tuple(matches)) if r is recall else r for r in state.recalls)
+            )
+
+        return self._update_receipts(confirm)

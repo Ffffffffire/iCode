@@ -144,6 +144,8 @@ def single_call_row(
             elif category == "memory_write":
                 if receipt.get("changed") is False:
                     label = _MEMORY_UNCHANGED
+                elif tool_name == "rename_memory" and receipt.get("changed") is True:
+                    label = _MEMORY_UPDATED
                 elif receipt.get("state") == "candidate" and receipt.get("changed") is True:
                     label = _MEMORY_CANDIDATE
                 elif receipt.get("state") == "active" and receipt.get("changed") is True:

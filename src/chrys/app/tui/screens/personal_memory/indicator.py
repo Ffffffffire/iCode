@@ -17,7 +17,7 @@ from chrys.app.tui.i18n import render_str
 from chrys.app.tui.personal_memory_messages import RECALL_TIP
 from chrys.app.tui.util.static_update import update_static_in_place
 from chrys.app.tui.widgets.selection import NonSelectableStatic
-from chrys.foundation.events.personal_memory import PersonalMemoryChanged, PersonalMemoryCommand
+from chrys.foundation.events.personal_memory import PendingConsent, PersonalMemoryChanged, PersonalMemoryCommand
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.models.personal_memory import MemorySnapshot
 from chrys.service.personal_memory.organize import OrganizeQueue
@@ -72,7 +72,7 @@ class PersonalMemoryIndicator(NonSelectableStatic):
         self._workspace = workspace
         self._locale_controller = locale_controller
         self._snapshot = MemorySnapshot()
-        self._consents: tuple[tuple[str, str], ...] = ()
+        self._consents: tuple[PendingConsent, ...] = ()
         self._view = ""
         self._compact = False
         self._failed_title = ""
@@ -139,11 +139,16 @@ class PersonalMemoryIndicator(NonSelectableStatic):
         )
 
     def watch_session_id(self) -> None:
+        self._consents = ()
         self._failed_title = ""
         self._failure_code = ""
         if self.is_mounted:
             self.refresh_localization()
             self.run_worker(self._load, group="personal-memory-status", exclusive=True)
+
+    def consent_ids(self, session_id: str) -> tuple[str, ...]:
+        """The batch the footer last showed for this chat."""
+        return tuple(item.id for item in self._consents if item.request.session_id == session_id)
 
     def watch_workspace_cwd(self) -> None:
         if self.is_mounted:
@@ -161,7 +166,7 @@ class PersonalMemoryIndicator(NonSelectableStatic):
         ]
         pending = sum(entry.state == "candidate" for entry in entries)
         recall = next((item for item in reversed(self._snapshot.recalls) if item.session_id == self.session_id), None)
-        recalled = len(recall.matches) if recall else 0
+        recalled = len(recall.provided) if recall else 0
         needs_review = OrganizeQueue(replace(self._snapshot, entries=tuple(entries))).needs_review
         weekly = self._snapshot.buddy_notifications and self._snapshot.review_notice is not None
         if self._failed_title:
@@ -217,7 +222,7 @@ class PersonalMemoryIndicator(NonSelectableStatic):
             ref = m.FAIL_UNAVAILABLE.bind()
             tooltip = render_str(localizer, ref) if localizer else format_message(ref)
         elif self._consents:
-            titles = " / ".join(sanitize_legacy_scalar(title) for _id, title in self._consents[:3])
+            titles = " / ".join(sanitize_legacy_scalar(item.draft.title) for item in self._consents[:3])
             ref = m.CONSENT_WARNING.bind(titles=titles)
             tooltip += "\n" + (render_str(localizer, ref) if localizer else format_message(ref))
         elif needs_review:

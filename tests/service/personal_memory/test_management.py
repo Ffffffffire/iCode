@@ -11,7 +11,10 @@ from pathlib import Path
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.personal_memory import MemoryDraft, MemoryFollowUp, MemorySource
 from chrys.foundation.platform.files import atomic_write_owner_only_text
-from chrys.kernel import Message
+from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
+from chrys.kernel import Agent, Message
+from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
+from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.personal_memory.runtime import MemoryReference, PersonalMemoryRuntime
 from chrys.service.personal_memory.store import PersonalMemoryStore
 
@@ -20,11 +23,21 @@ def runtime_for(store: PersonalMemoryStore, workspace: Path) -> PersonalMemoryRu
     return PersonalMemoryRuntime(bus=EventBus(), session_id="s", workspace=str(workspace), store=store)
 
 
+async def _answer(runtime: PersonalMemoryRuntime, message: Message) -> None:
+    ensure_analytics_item_id(message.additional_properties)
+    reminder = SystemReminderMiddleware(personal_memory=runtime)
+    reminder.prepare_turn()
+    async with Agent(
+        client=MockChatClient([MockResponse(text="Ready")]), middleware=[*runtime.middleware(), reminder]
+    ) as agent:
+        await agent.run([message])
+
+
 async def test_application_and_user_correction_have_separate_evidence(tmp_path: Path) -> None:
     store = PersonalMemoryStore(tmp_path / "memory.json")
     entry = store.save(MemoryDraft("Cache versions", "Check versions first", "cache stale"), MemorySource())
     runtime = runtime_for(store, tmp_path)
-    await runtime.prepare([Message("user", ["Diagnose stale cache versions"])])
+    await _answer(runtime, Message("user", ["Diagnose stale cache versions"]))
     assert '"outcome": "applied"' in await runtime.review_memory(entry.id, 1, "applied", "Start by checking versions")
     assert (await runtime.review_memory(entry.id, 1, "helpful", "Assumed approval")).startswith("Error:")
     runtime.observe([Message("user", ["That memory is incorrect; our cache has no versions."])])
@@ -46,7 +59,7 @@ async def test_identical_text_on_new_turn_has_new_receipt_and_exclusion_scope(tm
     entry = store.save(MemoryDraft("Cache versions", "Check versions first", "cache stale"), MemorySource())
     runtime = runtime_for(store, tmp_path)
     first = Message("user", ["Check stale cache versions"])
-    await runtime.prepare([first])
+    await _answer(runtime, first)
     turn = store.load().recalls[-1].turn_id
     await runtime.review_memory(entry.id, 1, "not_applicable", "This attempt has no cache")
     assert entry.id not in (await runtime.prepare([first]) or "")

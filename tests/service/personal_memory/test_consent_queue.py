@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -13,9 +14,10 @@ from chrys.foundation.models.personal_memory import MemoryDraft, MemorySource
 from chrys.kernel import Message
 from chrys.service.personal_memory.consent import ConsentQueue, shared_queue
 from chrys.service.personal_memory.runtime import PersonalMemoryRuntime
-from chrys.service.personal_memory.store import PersonalMemoryStore
+from chrys.service.personal_memory.store import MemoryStoreError, PersonalMemoryStore
 
 _DRAFT = MemoryDraft("提交前先跑测试", "提交前先跑测试", "")
+_REQUEST = MemorySource(session_id="one", quote="the results are in")
 
 
 @pytest.fixture(autouse=True)
@@ -27,31 +29,42 @@ def _empty_queue():
 
 def test_a_span_of_the_latest_message_is_queued_not_refused() -> None:
     queue = ConsentQueue()
-    item = queue.offer(title="T", draft=_DRAFT, source=MemorySource(), span="the results are in")
-    assert queue.pending() == (item,)
-    assert queue.take(item.id) is item
-    assert queue.take(item.id) is None
+    item = queue.offer(draft=_DRAFT, source=MemorySource(), request=_REQUEST)
+    assert queue.pending("one") == (item,)
+    with queue.answer("one", item.id) as reserved:
+        assert reserved == item
+        with pytest.raises(MemoryStoreError, match="No matching memory"), queue.answer("one", item.id):
+            pytest.fail("an in-flight decision cannot be answered twice")
+    assert not queue.pending("one")
 
 
 def test_expired_proposals_disappear_instead_of_surfacing_later() -> None:
     now = [0.0]
     queue = ConsentQueue(ttl_seconds=10, clock=lambda: now[0])
-    item = queue.offer(title="T", draft=_DRAFT, source=MemorySource(), span="s")
+    item = queue.offer(draft=_DRAFT, source=MemorySource(), request=_REQUEST)
     now[0] = 11.0
-    assert queue.pending() == ()
-    assert queue.take(item.id) is None
+    assert queue.pending("one") == ()
+    with pytest.raises(MemoryStoreError, match="No matching memory"), queue.answer("one", item.id):
+        pytest.fail("an expired proposal cannot be answered")
 
 
-def test_the_queue_drops_the_oldest_proposal_past_its_limit() -> None:
+def test_full_queue_preserves_its_displayed_batch_and_other_chats_can_offer() -> None:
     now = [0.0]
     queue = ConsentQueue(limit=2, clock=lambda: now[0])
-    first = queue.offer(title="A", draft=_DRAFT, source=MemorySource(), span="s")
+    first = queue.offer(draft=replace(_DRAFT, title="A"), source=MemorySource(), request=_REQUEST)
     now[0] = 1.0
-    queue.offer(title="B", draft=_DRAFT, source=MemorySource(), span="s")
+    second = queue.offer(draft=replace(_DRAFT, title="B"), source=MemorySource(), request=_REQUEST)
     now[0] = 2.0
-    queue.offer(title="C", draft=_DRAFT, source=MemorySource(), span="s")
-    assert [item.title for item in queue.pending()] == ["B", "C"]
-    assert first.id not in {item.id for item in queue.pending()}
+    with pytest.raises(MemoryStoreError) as full:
+        queue.offer(draft=replace(_DRAFT, title="C"), source=MemorySource(), request=_REQUEST)
+    assert full.value.code == "memory_consent_full"
+    assert queue.pending("one") == (first, second)
+    other = queue.offer(draft=_DRAFT, source=MemorySource(), request=replace(_REQUEST, session_id="two"))
+    assert queue.pending("two") == (other,)
+    with queue.answer("one", first.id):
+        pass
+    third = queue.offer(draft=replace(_DRAFT, title="C"), source=MemorySource(), request=_REQUEST)
+    assert queue.pending("one") == (second, third)
 
 
 def _runtime(tmp_path) -> tuple[PersonalMemoryRuntime, PersonalMemoryStore]:
@@ -80,7 +93,7 @@ async def test_a_grounded_span_without_a_save_request_is_queued(tmp_path) -> Non
     assert payload["state"] == "awaiting-confirmation"
     assert payload["queued"]
     assert store.load().entries == ()
-    assert len(shared_queue().pending()) == 1
+    assert len(shared_queue().pending("one")) == 1
 
 
 async def test_an_invented_span_is_still_refused(tmp_path) -> None:
@@ -98,4 +111,4 @@ async def test_an_invented_span_is_still_refused(tmp_path) -> None:
     )
     assert result.startswith("Error:")
     assert store.load().entries == ()
-    assert shared_queue().pending() == ()
+    assert shared_queue().pending("one") == ()

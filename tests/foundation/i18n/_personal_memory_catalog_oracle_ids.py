@@ -11,6 +11,7 @@ PERSONAL_MEMORY_MESSAGE_IDS: frozenset[str | tuple[str, str]] = frozenset(
         "tui.personal_memory.consent_drop_all",
         "tui.personal_memory.consent_drop_binding",
         "tui.personal_memory.consent_empty",
+        "tui.personal_memory.consent_full",
         "tui.personal_memory.consent_review_title",
         "tui.personal_memory.consent_save_all",
         "tui.personal_memory.consent_span",

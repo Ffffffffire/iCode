@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Selective personal memory catalog; selection is frozen for a turn."""
+"""Selective personal memory for the current request."""
 
 from __future__ import annotations
 
@@ -27,5 +27,9 @@ class PersonalMemorySource:
         if self._runtime is not None:
             self._runtime.observe(messages)
 
-    async def snapshot(self, messages: Sequence[Message]) -> str | None:
-        return await self._runtime.prepare(messages) if self._runtime is not None else None
+    async def snapshot(self, messages: Sequence[Message], *, continuing: bool = False) -> str | None:
+        return await self._runtime.prepare(messages, continuing=continuing) if self._runtime is not None else None
+
+    def project_tool_results(self, messages: list[Message]) -> None:
+        if self._runtime is not None:
+            self._runtime.project_tool_results(messages)

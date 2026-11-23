@@ -4,7 +4,7 @@
 
 The memory runtime lives in ``service`` and cannot reach the recorder, so it publishes
 :class:`PersonalMemoryTrace` on the bus; this adapter owns the recorder and writes the
-event. Payloads keep counts and codes only: titles and bodies never reach the log.
+event. The opening message ID can link a later consent decision to its source turn.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 from chrys.foundation.events.personal_memory import PersonalMemoryTrace
 from chrys.foundation.trajectory.context import TrajectoryContext
 from chrys.foundation.trajectory.event_types import EventType
+from chrys.foundation.trajectory.ids import is_valid_analytics_id
 
 _EVENT_TYPES = {
     "save_committed": EventType.MEMORY_SAVE_COMMITTED,
@@ -31,4 +32,6 @@ async def memory_trace_draft(context: TrajectoryContext, event: PersonalMemoryTr
         "characters": event.characters,
         "outcome": event.outcome,
     }
+    if is_valid_analytics_id(event.opening_item_id):
+        payload["opening_item_id"] = event.opening_item_id
     await context.sink.emit(context.draft(_EVENT_TYPES[event.kind], payload=payload))

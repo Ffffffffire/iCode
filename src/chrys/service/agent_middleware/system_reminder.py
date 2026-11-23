@@ -358,7 +358,6 @@ class TurnReminderState:
     last_words: LastWordsTurn | None = None
     """The Phase 4 slot ``compaction.last_words_state.LastWordsState`` owns; None until it writes one."""
     personal_memory: str | None = None
-    personal_memory_ready: bool = False
 
 
 class LastWordsPort(Protocol):
@@ -589,7 +588,6 @@ class SystemReminderMiddleware(ChatMiddleware):
                 extension_catalogs=previous.extension_catalogs,
                 switch=previous.switch,
                 personal_memory=previous.personal_memory,
-                personal_memory_ready=previous.personal_memory_ready,
             )
         else:
             snapshot = self._snapshot_turn_reminders(usage=usage or {})
@@ -943,15 +941,15 @@ class SystemReminderMiddleware(ChatMiddleware):
         context: ChatContext,
         call_next: Callable[[], Awaitable[None]],
     ) -> None:
-        # Build the turn holder before awaiting selective local recall. The
-        # resulting catalog is fixed for the turn and recorded by the same
-        # request-delivery mechanism as the other catalogs.
+        # Another window can change or withdraw a memory between model calls.
         self._build_reminder_items()
         memory_state = self._turns.local()
-        self._sources.personal_memory.observe(context.messages)
-        if memory_state is not None and not memory_state.personal_memory_ready and not _is_continuation_poll(context):
-            memory_state.personal_memory = await self._sources.personal_memory.snapshot(context.messages)
-            memory_state.personal_memory_ready = True
+        handle = _service_handle(context.options.get("conversation_id") if context.options is not None else None)
+        held = self._held_catalogs[1] if self._held_catalogs is not None and self._held_catalogs[0] == handle else {}
+        if memory_state is not None and not _is_continuation_poll(context):
+            memory_state.personal_memory = await self._sources.personal_memory.snapshot(
+                context.messages, continuing=bool(held)
+            )
         reminder_items = self._build_reminder_items()
         applied_switch: SwitchSnapshot | None = None
         # Replace user messages in the per-call shallow copy only.  This
@@ -963,6 +961,8 @@ class SystemReminderMiddleware(ChatMiddleware):
         # list; the kernel constructor's public annotation is the broader
         # ``Sequence`` accepted at its external boundary.
         messages = cast("list[Message]", context.messages)
+        if not _is_continuation_poll(context):
+            self._sources.personal_memory.project_tool_results(messages)
         target, target_idx = self._find_user_message(messages)
         if target is not None and (not _is_visible(target) or _is_continuation_poll(context)):
             # An excluded message never reaches the wire, and a poll's
@@ -970,8 +970,8 @@ class SystemReminderMiddleware(ChatMiddleware):
             # delivery that never happened.
             target, target_idx = None, -1
         records = self._rendered_records(messages)
-        handle = _service_handle(context.options.get("conversation_id") if context.options is not None else None)
-        held = self._held_catalogs[1] if self._held_catalogs is not None and self._held_catalogs[0] == handle else {}
+        memory_catalog = memory_state.personal_memory if memory_state is not None else None
+        visible_memory = memory_catalog or self._sources.personal_memory.withdrawn
         in_view = {**held, **_latest_visible_catalogs(messages, records)}
         turn_recorded = self._turn_recorded(messages, records, target_idx) if target is not None else []
         new_items = self._unsent_reminders(in_view, turn_recorded, reminder_items) if target is not None else []
@@ -995,7 +995,11 @@ class SystemReminderMiddleware(ChatMiddleware):
             if message.role != "user" or not _is_visible(message):
                 # Excluded messages never reach the wire; nothing to render.
                 continue
-            reminders = [item.text for item in records[msg_idx]]
+            reminders = [
+                item.text
+                for item in records[msg_idx]
+                if item.name != self._sources.personal_memory.name or item.text == visible_memory
+            ]
             last_words_record = read_last_words_record(message.additional_properties)
             last_words = [self._recorded_last_words(last_words_record)] if last_words_record is not None else []
             if msg_idx == target_idx:
@@ -1042,6 +1046,25 @@ class SystemReminderMiddleware(ChatMiddleware):
                 applied_switch = state.switch
 
         polled = _is_continuation_poll(context)
+        memory_source = self._sources.personal_memory
+        if (
+            target_idx < 0
+            and not polled
+            and memory_state is not None
+            and memory_source.name in held
+            and all(m.role != "user" for m in messages)
+        ):
+            # A service-side tool delta has no local user carrier for a revised or withdrawn catalog.
+            current = memory_state.personal_memory or memory_source.withdrawn
+            if current != held[memory_source.name]:
+                new_items.append(_ReminderItem("catalog", current, memory_source.name))
+                messages.append(
+                    Message(
+                        "user",
+                        [wrap_system_reminder(current)],
+                        additional_properties={HistoryMarkerKind.CONTINUATION_KEY: True},
+                    )
+                )
         if not polled:
             # Unknown until this call is answered: a failed call may or may
             # not have left its catalogs in the conversation.

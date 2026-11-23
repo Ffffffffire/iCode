@@ -14,7 +14,7 @@ Keep information that can change a future judgment or action in a recognizable s
 | “When this project's report stays stale, inspect the persisted artifact version first” | A lesson for this project only |
 | “Use one text-only slide for this presentation” | A temporary task requirement, not automatically a lasting preference |
 
-Project-scoped entries still belong to your private Personalized Memory library. They do not become shared team or organizational rules automatically. One failure must not become a permanent negative judgment about your abilities, personality or an approach.
+Project-scoped entries belong to your private library. Saying “for this project only” keeps a new memory in the current workspace. To change an existing entry’s scope, use the library editor. One failure must not become a permanent judgment about you or an approach.
 
 You can ask the agent to study the built-in agent profiles, document its analysis, and add the reusable method to your personal memory. The document holds the full analysis. A memory keeps a reusable rule, the situation where it applies, and a concrete example or check. The details show a quotation from the analysis or material read so you can verify the evidence.
 
@@ -22,9 +22,9 @@ After discussing a method, you can also say “Use this approach in future tasks
 
 ## Reviewing proposals before they are saved
 
-A save the agent suggests but did not derive from a direct request waits for you. The footer badge reads `Mem · Save? N`; clicking it, or typing `/memory pending`, opens a modal listing each proposal with its title, full text and the words it came from. Press `y` or **Save all** to keep the batch, `n` or **Drop all** to discard it, and `Esc` to close without deciding. Nothing reaches the library until you answer, and unconfirmed proposals expire after 24 hours or when iCode restarts.
+When the agent attempts a direct save and your permission is unclear, the proposal waits in this chat. Click the footer badge or type `/memory pending` to inspect its title, text and quotation. Press `y` to save the proposals shown, `n` to drop them, or `Esc` to decide later. A proposal arriving while the review is open waits for the next review. Confirming a correction checks its original entry and revision. After a failed write you can retry or discard the proposal.
 
-Each proposal survives only if its quote appears in your latest message, outside code blocks, quotes and backticks, within 200 characters, and the batch stays under 20 entries. Those checks run without interpreting your wording, so any language works.
+A proposal needs a quotation of up to 200 characters from your latest message, outside pasted or quoted examples. Each chat can hold up to 20 pending proposals. Answer existing proposals to make room. They expire after 24 hours or when iCode exits.
 
 ## Types, topics and scope
 
@@ -103,7 +103,7 @@ New candidates use the existing review notice and appear in `/memory` and Buddy'
 
 `/memory add <text>` writes one line yourself: the command is the confirmation, so nothing is inferred from how you phrased it. The first sentence becomes the title, your words are kept as the content, and the text must stay under 600 characters. Use it when you want an entry saved now, or when an assistant-proposed save was refused and you would rather write the entry in your own words. `/memory` on its own still opens the library.
 
-When the assistant proposes a save you did not clearly ask for, nothing is written: the footer shows `Mem · Save? N` and the proposal waits for you. `/memory confirm` saves everything waiting, `/memory decline` drops it, and either command takes an ID to answer a single proposal. Proposals expire after 24 hours, and a restart clears them.
+`/memory confirm` saves the proposals currently listed for this chat. `/memory decline` drops them. Append a proposal ID to either command to answer one proposal.
 
 You can state a preference and then ask “polish and remember that preference” without repeating it. Polishing normally creates one or two self-contained sentences, with the original quotation stored separately. Suggestions added by the assistant are not automatically endorsed preferences. They must not introduce unsupported prohibitions, exceptions or claims of verified benefits.
 
@@ -117,7 +117,9 @@ If a save attempt is rejected, the footer shows **Memory · Not saved**. Hover f
 
 ## What recall records tell you
 
-**This turn** shows the entries and revisions supplied to the model, matching terms, retrieval reasons and sources. Reasons distinguish memory IDs, titles, keywords, related terminology, similar spelling and continuation of the previous task. Records retain the latest recall state for a bounded number of conversations, not a complete history of every turn's use.
+**This turn** shows the entries and revisions carried in a model request that received a response, with the matching terms, retrieval reasons and sources. A lookup prepared before cancellation and an inspection for a write do not count as delivery. After delivery the agent can report which version it applied. Your feedback records whether it helped.
+
+Each new request rechecks the local library. Editing, pausing, forgetting or turning memory off withdraws old advice from subsequent request assembly, including replayed tool results. A provider continuing a stored conversation receives a revision or withdrawal. Requests already sent, ordinary conversation messages and saved transcripts retain their original content.
 
 **L0** provides explicitly selected always-available preferences and at most one due follow-up. **L1** searches the opening task. When a request clearly asks for separate checks, such as verifying rollback and checking staging configuration, each check has its own candidate ranking. Results share the same prompt budget. **L2** checks concrete details of a proposed local action, such as the target file or a command's output argument, before tools execute. Ordinary edits within the same action reuse its check. A change in the deliverable can trigger another check at the same path. A check without new evidence leaves the receipt and the supplement budget untouched. Up to two L2 supplements are allowed per turn. On-request and off modes disable L2. **L3** lets the agent search explicitly before choosing a format, approach or risk level. It can search with up to two alternative phrasings of the same decision, using one supplement. Details identify the stage.
 
@@ -174,13 +176,13 @@ Paused entries stop participating in subsequent recall and can be restored. Forg
 
 ## Titles, recall views and the review trail
 
-A title carries the topic, not a sentence: the library rejects titles over 40 characters that end in punctuation or split on a comma. Ask iCode to rename an entry and it changes only the title; text, evidence and revision history stay, and the revision number goes up by one.
+Use a short topic phrase. Chat renames accept up to 40 characters and reject trailing sentence punctuation or a comma clause. Ask iCode to rename the entry in the current chat. A successful change creates a revision and preserves the content, source and state.
 
 When the agent inspects entries before writing, it gets an index by default: id, title, revision, state, topics and when to use. The text and older revisions come only when it asks for the full view. Consecutive writes after one inspection no longer need a second lookup, and replacing an entry requires having inspected that entry's current revision.
 
-Proposals the agent writes never enter the library on their own. A save the agent performed without your request waits in the badge until you confirm or decline it, and each outcome is written to the session trajectory as `memory.save.committed`, `memory.save.rejected`, `memory.recall.served` or `memory.consent.resolved`, with counts and codes only. Titles and bodies never reach that log. A confirmed proposal is recorded with the `consent` authorization, so the history distinguishes your decision from an explicit `/memory add`.
+The session trajectory records save outcomes, lookups, confirmation requests and decisions with identifiers, codes and counts. You can inspect the text and source in the library. The history distinguishes your confirmation from a direct save.
 
-Pending proposals live in the running process only: they survive neither a restart nor another session, which is why the modal lists what this session asked for.
+If you switch chats, pending proposals stay with the originating chat until they expire.
 
 ## Review and maintenance
 

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Offline layer-by-layer memory recall evaluation; no model or user-store writes.
+"""Offline layer-by-layer recall through the kernel with a scripted client and an isolated store.
 
 Run with --cases <json> --output <json>. Labels include their provenance and
 review status; an authored paraphrase must never be labelled a historical miss.
@@ -20,8 +20,10 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.personal_memory import MemoryDraft, MemorySnapshot, MemorySource, PersonalMemory
 from chrys.foundation.platform.files import atomic_write_owner_only_text
 from chrys.foundation.tool_kinds import set_tool_kind
-from chrys.kernel import FunctionTool, Message
-from chrys.kernel.middleware import FunctionInvocationContext
+from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
+from chrys.kernel import Agent, FunctionTool, Message
+from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
+from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.personal_memory.runtime import PersonalMemoryRuntime
 from chrys.service.personal_memory.store import STORE_VERSION, PersonalMemoryStore, workspace_key
 
@@ -56,6 +58,10 @@ async def evaluate(dataset: dict) -> dict:
         known = {e.id for e in entries}
         if len(known) != len(entries):
             raise ValueError("Evaluation memories need unique IDs")
+        catalogs = {
+            mode: json.dumps({"version": STORE_VERSION, **asdict(MemorySnapshot(mode=mode, entries=entries))})
+            for mode in {case.get("mode", "auto") for case in dataset["cases"]}
+        }
         for case in dataset["cases"]:
             expected = case["expected"]
             labelled = {mid for ids in expected.values() for mid in ids}
@@ -67,38 +73,44 @@ async def evaluate(dataset: dict) -> dict:
             ):
                 raise ValueError("Evaluation labels must name known layers/memories and cannot contradict each other")
             store = PersonalMemoryStore(root / f"{len(results)}.json")
-            atomic_write_owner_only_text(
-                store.path,
-                json.dumps(
-                    {"version": STORE_VERSION, **asdict(MemorySnapshot(mode=case.get("mode", "auto"), entries=entries))}
-                ),
-            )
+            atomic_write_owner_only_text(store.path, catalogs[case.get("mode", "auto")])
             runtime = PersonalMemoryRuntime(
                 bus=EventBus(),
                 session_id="evaluation",
                 workspace=str(root / case.get("workspace", "icode")),
                 store=store,
             )
-            await runtime.prepare([Message("user", [case["query"]])])
-            if case.get("action"):
-                action = case["action"]
-                function = FunctionTool(name=action["name"], func=lambda: "Completed")
-                set_tool_kind(function, action["kind"])
-                context = FunctionInvocationContext(function, action["arguments"])
-
-                async def complete(tool_context: FunctionInvocationContext = context) -> None:
-                    tool_context.result = "Completed"
-
-                await runtime.process(context, complete)
-            search_errors = []
-            for search in case.get("searches", ()):
-                response = await runtime.recall_memory(
-                    search["query"], for_update=search.get("for_update", False), alternatives=search.get("alternatives")
-                )
-                if response.startswith("Error: "):
-                    search_errors.append(response)
+            tools = [runtime.recall_memory]
+            replies = []
+            if action := case.get("action"):
+                if action["name"] != "recall_memory":
+                    function = FunctionTool(
+                        name=action["name"],
+                        func=lambda **_kwargs: "Completed",
+                        input_model={"type": "object", "additionalProperties": True},
+                    )
+                    set_tool_kind(function, action["kind"])
+                    tools.append(function)
+                replies.append(MockResponse(tool_calls=[(action["name"], "action", action["arguments"])]))
+            replies.extend(
+                MockResponse(tool_calls=[("recall_memory", f"search-{i}", search)])
+                for i, search in enumerate(case.get("searches", ()))
+            )
+            client = MockChatClient([*replies, MockResponse(text="Done")])
+            reminder = SystemReminderMiddleware(personal_memory=runtime)
+            reminder.prepare_turn()
+            user = Message("user", [case["query"]])
+            ensure_analytics_item_id(user.additional_properties)
+            async with Agent(client=client, tools=tools, middleware=[*runtime.middleware(), reminder]) as agent:
+                await agent.run([user])
+            search_errors = [
+                c.result
+                for m in client.call_history[-1][0]
+                for c in m.contents
+                if c.type == "function_result" and isinstance(c.result, str) and c.result.startswith("Error: ")
+            ]
             state = store.load()
-            matches = state.recalls[-1].matches if state.recalls else ()
+            matches = state.recalls[-1].provided if state.recalls else ()
             actual = {layer: {m.memory_id for m in matches if m.layer == layer} for layer in ("L0", "L1", "L2", "L3")}
             missing = {
                 layer: sorted(set(ids) - actual[layer]) for layer, ids in expected.items() if set(ids) - actual[layer]

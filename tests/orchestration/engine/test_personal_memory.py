@@ -35,6 +35,32 @@ def _profile() -> AgentProfile:
     )
 
 
+async def test_main_chat_can_rename_memory_with_its_original_evidence(agent_engine, monkeypatch: pytest.MonkeyPatch):
+    store = PersonalMemoryStore()
+    original = store.save(
+        MemoryDraft("Rollback notes", "Practice rollback", "Release"), MemorySource(quote="Our drill")
+    )
+    client = MockChatClient(
+        [
+            MockResponse(
+                tool_calls=[
+                    ("rename_memory", "rename", {"memory_id": original.id, "revision": 1, "title": "Release drill"})
+                ]
+            ),
+            MockResponse(text="Renamed."),
+        ]
+    )
+    monkeypatch.setattr(builder, "create_client", create_autospec(builder.create_client, return_value=client))
+    bus = EventBus()
+    engine = agent_engine(bus, settings=Settings(), initial_approval_mode=ApprovalMode.BYPASS)
+    await engine.start(_profile())
+    await bus.publish(UserMessage(text="Rename the rollback memory to Release drill."))
+    await await_run_task_chain(engine, turn_state=engine.turns.turn_state)
+    (renamed,) = store.load().entries
+    assert renamed.id == original.id and renamed.revision == 2
+    assert renamed.draft == replace(original.draft, title="Release drill") and renamed.source == original.source
+
+
 async def test_real_engine_records_use_and_user_completion_without_extra_model(
     agent_engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -226,7 +252,7 @@ async def test_actual_engine_recalls_scoped_memory_then_withdraws_when_off(
     await await_run_task_chain(engine, turn_state=engine.turns.turn_state)
     last_user = [message for message in client.call_history[-1][0] if message.role == "user"][-1]
     assert "Previously recalled personal memories are withdrawn" in (last_user.text or "")
-    assert "Check persisted artifact versions" not in (last_user.text or "")
+    assert all("Check persisted artifact versions" not in (m.text or "") for m in client.call_history[-1][0])
 
 
 async def test_model_suggestion_has_quote_and_waits_for_confirmation(

@@ -40,7 +40,6 @@ from chrys.app.tui.screens.main.action_availability import check_main_action
 from chrys.app.tui.screens.main.btw import BTW_BUSY, BtwController
 from chrys.app.tui.screens.main.commands import (
     INVALID_COMMAND_TITLE_REF,
-    MEMORY_ADD_SAVED,
     MEMORY_ADD_TOO_LONG,
     MEMORY_ADD_USAGE,
     SlashCommandActions,
@@ -171,7 +170,6 @@ from chrys.foundation.i18n import DisplaySequence, Localizer, MessageRef, msg
 from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
-from chrys.foundation.models.personal_memory import MemoryDraft
 from chrys.foundation.platform import get_platform, safe_getcwd
 from chrys.foundation.text.draft_references import iter_reference_labels
 from chrys.service.approval.policy import ApprovalMode
@@ -2570,7 +2568,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             message = MEMORY_ADD_TOO_LONG if error.code == "memory_text_too_long" else MEMORY_ADD_USAGE
             self.notify(render_str(widget_localizer(self), message.bind()), severity="warning", markup=False)
             return
-        self.run_worker(self._publish_memory_add(draft), group="memory-add")
+        command = PersonalMemoryCommand(session_id=self.chat_session_id, action="save", draft=draft)
+        self.run_worker(self._services.bus.publish(command), group="memory-add")
 
     def action_memory_review(self) -> None:
         """Open the review modal for proposals waiting on the user."""
@@ -2579,25 +2578,25 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self.app.push_screen(ConsentReviewScreen(bus=self._services.bus, session_id=self.chat_session_id))
 
     def action_memory_consent(self, consent_id: str, *, accept: bool) -> None:
-        """Answer one queued memory proposal, or all of them when no id is given."""
-        self.run_worker(self._publish_memory_consent(consent_id, accept=accept), group="memory-consent")
+        """Answer one proposal or the batch displayed in the current chat."""
+        from chrys.app.tui.screens.personal_memory.messages import CONSENT_EMPTY
 
-    async def _publish_memory_consent(self, consent_id: str, *, accept: bool) -> None:
-        from chrys.foundation.events.personal_memory import PersonalMemoryCommand
+        session_id = self.chat_session_id
+        targets = (consent_id,) if consent_id else self.query_one(PersonalMemoryIndicator).consent_ids(session_id)
+        if not targets:
+            self.notify(render_str(widget_localizer(self), CONSENT_EMPTY.bind()), markup=False)
+            return
+        self.run_worker(self._publish_memory_consent(session_id, targets, accept=accept), group="memory-consent")
 
-        await self._services.bus.publish(
-            PersonalMemoryCommand(
-                session_id=self.chat_session_id,
-                action="consent_confirm" if accept else "consent_decline",
-                consent_id=consent_id,
+    async def _publish_memory_consent(self, session_id: str, targets: tuple[str, ...], *, accept: bool) -> None:
+        for consent_id in targets:
+            await self._services.bus.publish(
+                PersonalMemoryCommand(
+                    session_id=session_id,
+                    action="consent_confirm" if accept else "consent_decline",
+                    consent_id=consent_id,
+                )
             )
-        )
-
-    async def _publish_memory_add(self, draft: MemoryDraft) -> None:
-        await self._services.bus.publish(
-            PersonalMemoryCommand(session_id=self.chat_session_id, action="save", draft=draft)
-        )
-        self.notify(render_str(widget_localizer(self), MEMORY_ADD_SAVED.bind()), markup=False)
 
     def _continue_memory_follow_up(self, prompt: str) -> bool:
         input_bar = self.query_one(InputBar)

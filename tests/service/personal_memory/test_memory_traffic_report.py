@@ -75,6 +75,22 @@ async def test_the_report_counts_a_committed_save_and_its_recall(tmp_path: Path)
     assert main(["--root", str(tmp_path)]) == 0
 
 
+def test_a_proposal_counts_once_whether_it_is_saved_rejected_or_deferred() -> None:
+    rows = [
+        {"event_type": EventType.MEMORY_SAVE_COMMITTED, "payload": {"outcome": "new"}},
+        {"event_type": EventType.MEMORY_SAVE_REJECTED, "payload": {"code": "memory_source_missing"}},
+        *({"event_type": EventType.MEMORY_CONSENT_ASKED} for _ in range(3)),
+        {"event_type": EventType.MEMORY_SAVE_COMMITTED, "payload": {"outcome": "consent"}},
+        {"event_type": EventType.MEMORY_CONSENT_RESOLVED, "payload": {"outcome": "confirmed"}},
+        {"event_type": EventType.MEMORY_CONSENT_RESOLVED, "payload": {"outcome": "declined"}},
+        {"event_type": EventType.MEMORY_CONSENT_RESOLVED, "payload": {}},
+    ]
+    report = summarize([rows])
+    assert (report.propose_attempts, report.committed, report.rejected) == (5, 2, 1)
+    assert report.failure_rate == 1 / 5
+    assert (report.consent_confirmed, report.consent_declined) == (1, 1)
+
+
 @pytest.mark.asyncio
 async def test_a_session_with_no_memory_events_reports_zero_and_no_division() -> None:
     report = summarize([[{"event_type": EventType.TURN_STARTED, "payload": {}}]])

@@ -84,6 +84,7 @@ class MemoryMatch:
     routes: tuple[str, ...] = ()
     layer: Literal["L0", "L1", "L2", "L3"] = "L1"
     context_key: str = ""
+    delivered: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +97,11 @@ class MemoryRecall:
     excluded_ids: tuple[str, ...] = ()
     searches: int = 0
     context_chars: int = 0
+
+    @property
+    def provided(self) -> tuple[MemoryMatch, ...]:
+        """Matches whose delivery was recorded, excluding pending budget reservations."""
+        return tuple(match for match in self.matches if match.delivered)
 
 
 @dataclass(frozen=True, slots=True)

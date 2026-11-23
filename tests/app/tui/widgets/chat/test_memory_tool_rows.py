@@ -71,6 +71,7 @@ def test_related_memory_inspection_is_not_reported_as_advice_used() -> None:
         ("review_memory", {"outcome": "incorrect"}, "Recorded memory feedback: abcdef12"),
         ("update_follow_up", {"changed": True, "follow_up": {"status": "completed"}}, "Updated follow-up: abcdef12"),
         ("organize_memory", {"changed": True, "state": "candidate"}, "Memory to review: abcdef12"),
+        ("rename_memory", {"changed": True, "title": "Release drill"}, "Updated memory: Release drill"),
     ],
 )
 def test_management_receipts_are_in_native_memory_fold(name: str, receipt: dict, expected: str) -> None:

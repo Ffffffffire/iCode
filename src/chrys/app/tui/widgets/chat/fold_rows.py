@@ -285,6 +285,7 @@ def tool_category(tool_kind: str, hosted_family: str = "", *, tool_name: str = "
             "review_memory": "memory_write",
             "update_follow_up": "memory_write",
             "organize_memory": "memory_write",
+            "rename_memory": "memory_write",
         }.get(tool_name, "other")
     return _CATEGORY_BY_KIND.get(tool_kind, "other")
 

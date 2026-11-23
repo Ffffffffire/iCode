@@ -22,14 +22,13 @@ from chrys.app.tui.behaviors.insert_clipboard import INSERT_CLIPBOARD_BINDINGS, 
 from chrys.app.tui.binding_display import CLOSE_BINDING, localized_binding
 from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.app.tui.util.source_text import sanitize_source_text
-from chrys.foundation.events.personal_memory import PersonalMemoryCommand
+from chrys.foundation.events.personal_memory import PendingConsent, PersonalMemoryChanged, PersonalMemoryCommand
 
 from . import messages as m
 
 if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
     from chrys.foundation.i18n import MessageRef
-    from chrys.service.personal_memory.consent import PendingConsent
 
 
 class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[None]):
@@ -59,17 +58,28 @@ class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[None]):
         super().__init__()
         self._bus = bus
         self._session_id = session_id
+        self._shown: tuple[PendingConsent, ...] = ()
 
     def _text(self, message: MessageRef) -> str:
         return render_str(widget_localizer(self), message)
 
-    def _waiting(self) -> tuple[PendingConsent, ...]:
-        from chrys.service.personal_memory.consent import shared_queue
+    async def on_mount(self) -> None:
+        request = PersonalMemoryCommand(session_id=self._session_id, action="consent_list")
 
-        return shared_queue().pending(self._session_id)
+        async def receive(event: PersonalMemoryChanged) -> None:
+            if event.request_id == request.event_id and event.session_id == self._session_id:
+                self._shown = event.consents or ()
+
+        await self._bus.subscribe(PersonalMemoryChanged, receive)
+        try:
+            await self._bus.publish(request)
+        finally:
+            await self._bus.unsubscribe(PersonalMemoryChanged, receive)
+        if self._shown:
+            await self.recompose()
 
     def compose(self) -> ComposeResult:
-        waiting = self._waiting()
+        waiting = self._shown
         with Vertical(id="consent-frame") as frame:
             frame.border_title = Text(self._text(m.CONSENT_REVIEW_TITLE.bind()))
             yield Static(self._text(m.CONSENT_REVIEW_COUNT.bind(count=len(waiting))), id="consent-title")
@@ -88,11 +98,18 @@ class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[None]):
         body = Text()
         body.append(f"{index}. ", style="bold")
         body.append(sanitize_source_text(draft.title), style="bold")
+        scope = m.PROJECT if draft.workspace else m.PERSONAL
+        body.append(" · " + self._text(scope.bind()), style="dim")
+        if item.memory_id:
+            body.append("\n" + self._text(m.REPLACEMENT.bind(title=f"{item.memory_id} v{item.revision}")), style="dim")
         body.append("\n")
         body.append(sanitize_source_text(draft.content))
-        if item.span:
+        if item.request.quote:
             body.append("\n")
-            body.append(self._text(m.CONSENT_SPAN.bind(span=sanitize_source_text(item.span))), style="dim")
+            body.append(self._text(m.CONSENT_SPAN.bind(span=sanitize_source_text(item.request.quote))), style="dim")
+        if item.source.quote and item.source.quote != item.request.quote:
+            body.append("\n" + self._text(m.SOURCE.bind()) + " · ", style="dim")
+            body.append(sanitize_source_text(item.source.quote), style="dim")
         row = Static(body, classes="consent-row")
         row.tooltip = Text(sanitize_source_text(draft.when_to_use or draft.title))
         return row
@@ -107,11 +124,7 @@ class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[None]):
         await self._answer(accept=False)
 
     async def _answer(self, *, accept: bool) -> None:
-        awaiting = self._waiting()
-        if not awaiting:
-            self.dismiss(None)
-            return
-        for item in awaiting:
+        for item in self._shown:
             await self._bus.publish(
                 PersonalMemoryCommand(
                     session_id=self._session_id,

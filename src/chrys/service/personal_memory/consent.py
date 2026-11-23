@@ -12,26 +12,17 @@ from __future__ import annotations
 
 import secrets
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from threading import Lock
 
+from chrys.foundation.events.personal_memory import PendingConsent
 from chrys.foundation.models.personal_memory import MemoryDraft, MemorySource
+
+from .store import MemoryStoreError
 
 TTL_SECONDS = 24 * 60 * 60
 MAX_PENDING = 20
-
-
-@dataclass(frozen=True, slots=True)
-class PendingConsent:
-    """One proposed save waiting for the user to confirm or drop it."""
-
-    id: str
-    title: str
-    draft: MemoryDraft
-    source: MemorySource
-    span: str
-    session_id: str
-    created_at: float
 
 
 class ConsentQueue:
@@ -42,61 +33,97 @@ class ConsentQueue:
         *,
         ttl_seconds: float = TTL_SECONDS,
         limit: int = MAX_PENDING,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._ttl = ttl_seconds
         self._limit = limit
         self._clock = clock
         self._items: dict[str, PendingConsent] = {}
+        self._answering: set[str] = set()
+        self._lock = Lock()
 
     def offer(
         self,
         *,
-        title: str,
         draft: MemoryDraft,
         source: MemorySource,
-        span: str,
-        session_id: str = "",
+        request: MemorySource,
+        turn_id: str = "",
+        request_workspace: str = "",
+        memory_id: str = "",
+        revision: int = 0,
     ) -> PendingConsent:
-        """Queue one proposal, dropping the oldest ones past the size limit."""
+        """Queue one proposal in its chat, preserving in-flight confirmations."""
 
+        if not request.session_id:
+            raise MemoryStoreError("A memory proposal needs an active chat.", code="memory_consent_missing")
+        with self._lock:
+            if len(self._pending(request.session_id)) >= self._limit:
+                raise MemoryStoreError(
+                    "Review the waiting proposals in /memory pending before offering another memory.",
+                    code="memory_consent_full",
+                )
+            item = PendingConsent(
+                id=secrets.token_hex(8),
+                draft=draft,
+                source=source,
+                request=request,
+                turn_id=turn_id,
+                request_workspace=request_workspace,
+                memory_id=memory_id,
+                revision=revision,
+                created_at=self._clock(),
+            )
+            self._items[item.id] = item
+            return item
+
+    def pending(self, session_id: str) -> tuple[PendingConsent, ...]:
+        """Return only the proposals for this chat, oldest first."""
+
+        with self._lock:
+            return self._pending(session_id)
+
+    def _pending(self, session_id: str) -> tuple[PendingConsent, ...]:
         self._sweep()
-        item = PendingConsent(
-            id=secrets.token_hex(8),
-            title=title,
-            draft=draft,
-            source=source,
-            span=span,
-            session_id=session_id,
-            created_at=self._clock(),
-        )
-        self._items[item.id] = item
-        while len(self._items) > self._limit:
-            oldest = min(self._items.values(), key=lambda entry: entry.created_at)
-            self._items.pop(oldest.id, None)
-        return item
+        return tuple(item for item in self._items.values() if item.request.session_id == session_id)
 
-    def pending(self, session_id: str = "") -> tuple[PendingConsent, ...]:
-        """Proposals still awaiting an answer, oldest first."""
+    @contextmanager
+    def answer(self, session_id: str, consent_id: str) -> Generator[PendingConsent]:
+        """Reserve the displayed proposal until its decision commits. Failed writes remain reviewable."""
 
-        self._sweep()
-        items = self._items.values()
-        if session_id:
-            items = (item for item in items if item.session_id == session_id)
-        return tuple(sorted(items, key=lambda entry: entry.created_at))
-
-    def take(self, consent_id: str) -> PendingConsent | None:
-        """Remove and return one proposal; a second call for the same id finds nothing."""
-
-        self._sweep()
-        return self._items.pop(consent_id, None)
+        with self._lock:
+            self._sweep()
+            item = self._items.get(consent_id)
+            if item is None or item.request.session_id != session_id or consent_id in self._answering:
+                raise MemoryStoreError(
+                    "No matching memory proposal is waiting in this chat.", code="memory_consent_missing"
+                )
+            self._answering.add(consent_id)
+        answered = False
+        try:
+            yield item
+            answered = True
+        finally:
+            with self._lock:
+                self._answering.discard(consent_id)
+                if answered:
+                    self._items.pop(consent_id, None)
 
     def clear(self) -> None:
-        self._items.clear()
+        with self._lock:
+            self._items.clear()
+
+    def discard_referencing(self, removed_ids: set[str]) -> None:
+        """A forgotten target or source also withdraws its pending proposals in every chat."""
+        if removed_ids:
+            with self._lock:
+                for key, item in tuple(self._items.items()):
+                    if not removed_ids.isdisjoint(item.reference_ids):
+                        del self._items[key]
 
     def _sweep(self) -> None:
         cutoff = self._clock() - self._ttl
-        expired = [key for key, item in self._items.items() if item.created_at <= cutoff]
+        expired = [key for key, item in self._items.items() if item.created_at <= cutoff and key not in self._answering]
         for key in expired:
             self._items.pop(key, None)
 
@@ -105,6 +132,6 @@ _SHARED = ConsentQueue()
 
 
 def shared_queue() -> ConsentQueue:
-    """The process-wide queue the tool, the controller and the panel all read."""
+    """The process-local proposals shared by the tool and its command handler."""
 
     return _SHARED

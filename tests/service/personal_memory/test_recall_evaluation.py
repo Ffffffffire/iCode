@@ -7,18 +7,26 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from scripts.evaluate_personal_memory import evaluate
 
 
-async def test_curated_cases_cover_all_four_layers_and_strict_negative_labels() -> None:
+@pytest.mark.parametrize("shard", range(4))
+async def test_curated_cases_cover_all_four_layers_and_strict_negative_labels(shard: int) -> None:
     dataset = json.loads((Path(__file__).parent / "fixtures/recall_cases.json").read_text(encoding="utf-8"))
-    result = await evaluate(dataset)
-    assert result["cases"] >= 88 and result["strict_cases"] >= 24
+    cases = dataset["cases"]
+    assert len(cases) >= 88 and sum(bool(c.get("strict")) for c in cases) >= 24
+    assert {layer for c in cases for layer, ids in c["expected"].items() if ids} == {"L0", "L1", "L2", "L3"}
+    # Every case runs through the kernel and its own disk-backed library. Keep each test within the suite timeout.
+    selected = cases[shard::4]
+    result = await evaluate({**dataset, "cases": selected})
+    assert result["cases"] == len(selected) and result["strict_cases"] == sum(bool(c.get("strict")) for c in selected)
     assert result["failed_cases"] == 0, [
         r for r in result["results"] if r["missing"] or r["unexpected"] or r["search_errors"]
     ]
-    assert result["opening_hits"] > 0 and result["action_recoveries"] > 0 and result["standing_injections"] > 0
-    assert result["explicit_hits"] > 0
+    for layer, metric in (("L1", "opening_hits"), ("L2", "action_recoveries"), ("L3", "explicit_hits")):
+        assert result[metric] == sum(len(set(c["expected"].get(layer, ()))) for c in selected)
+    assert result["standing_injections"] >= sum(len(set(c["expected"].get("L0", ()))) for c in selected)
 
 
 async def test_incorrect_gold_label_is_reported_as_a_failure() -> None:

@@ -84,6 +84,9 @@ CONSENT_BADGE = msg("tui.personal_memory.consent_badge", fallback="Mem · Save? 
 CONSENT_CONFIRM_BINDING = msg("tui.personal_memory.consent_confirm_binding", fallback="Save all")
 CONSENT_DROP_BINDING = msg("tui.personal_memory.consent_drop_binding", fallback="Drop all")
 CONSENT_EMPTY = msg("tui.personal_memory.consent_empty", fallback="Nothing is waiting for you.")
+CONSENT_FULL = msg(
+    "tui.personal_memory.consent_full", fallback="Review the waiting proposals in /memory pending, then retry."
+)
 CONSENT_REVIEW_TITLE = msg("tui.personal_memory.consent_review_title", fallback="Proposed memories")
 CONSENT_REVIEW_COUNT = msg(
     "tui.personal_memory.consent_review_count",
@@ -320,6 +323,8 @@ def failure_message(code: str) -> MessageDef:
         "memory_not_distilled": FAIL_DISTILLED,
         "memory_request_missing": FAIL_REQUEST,
         "memory_consent_invalid": FAIL_REQUEST,
+        "memory_consent_full": CONSENT_FULL,
+        "memory_consent_missing": CONSENT_EMPTY,
         "memory_review_required": FAIL_REVIEW,
         "memory_disabled": FAIL_DISABLED,
         "memory_declined": FAIL_DISABLED,

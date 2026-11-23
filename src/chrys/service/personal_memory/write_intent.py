@@ -76,6 +76,40 @@ _FUTURE_USE = re.compile(
     re.IGNORECASE,
 )
 _NEGATION_WORD = re.compile(_NEGATION, re.IGNORECASE)
+_CURRENT_PROJECT = r"(?:this|the current)\s+(?:project|repo(?:sitory)?|workspace)\b"
+_CURRENT_PROJECT_ZH = r"(?:本|此|该|这个|当前)(?:项目|仓库|工作区)"
+_PROJECT_ONLY = re.compile(
+    rf"\b(?:(?:only|just)\s+(?:(?:appl(?:y|ies)\s+)?(?:for|in|to|within|on)\s+)?{_CURRENT_PROJECT}"
+    rf"|{_CURRENT_PROJECT}\s+(?:only|exclusively)\b|(?:limited|restricted|local)\s+to\s+{_CURRENT_PROJECT}"
+    r"|(?:project|workspace|repo(?:sitory)?)[ -]only\b)"
+    rf"|(?:只|仅)(?:能|应|在|对|限于?|用于|适用于|适用|应用于|保存在|记在)*{_CURRENT_PROJECT_ZH}"
+    rf"|{_CURRENT_PROJECT_ZH}(?:专用|限定)",
+    re.IGNORECASE,
+)
+_NEGATED_LIMIT = re.compile(
+    r"(?:\b(?:not|never|don['\u2019]t)\s+(?:\w+\s+){0,4}|(?:不(?:要|必|是|应)?|并非)\s*)$", re.IGNORECASE
+)
+_NO_CROSS_PROJECT = re.compile(
+    r"\b(?:do not|don['\u2019]t|never)\s+(?:apply|use|share|save|remember|reuse|carry)\b"
+    r"[^.!?,;\n]{0,50}(?:across|outside (?:of )?this|(?:in|to|with|for) other)\s+"
+    r"(?:projects?|repos?|repositor(?:y|ies)|workspaces?)\b"
+    r"|(?:不要|不许|不能|不应|不得|别|勿|禁止|不)(?:再)?(?:跨|(?:在|用于|应用到)其他)(?:项目|仓库|工作区)",
+    re.IGNORECASE,
+)
+_RENAME_TARGET = (
+    r"(?:(?:[\w-]+\s+){0,4}memor(?:y|ies)(?:\s+entr(?:y|ies))?|(?:this|that|these|those|the)\s+entr(?:y|ies))"
+    r"(?=\s*(?:$|[?!,;:]|\.(?![\w/\\])|\b(?:to|as|for|using|with|so|and)\b))"
+)
+_RENAME_TARGET_ZH = r"(?:(?:这|那|该|上述|这些|我的|当前)(?:几|两)?(?:个|条)?\s*)?(?:个人)?(?:记忆|条目)"
+_TITLE_ZH = r"(?:标题|名称|名字)"
+_RENAME_REQUEST = re.compile(
+    _REQUEST_PREFIX + rf"(?:(?:rename|retitle)\s+{_RENAME_TARGET}"
+    rf"|(?:change|update|shorten|revise)\s+(?:the\s+)?(?:title|name)s?\s+of\s+{_RENAME_TARGET}"
+    rf"|(?:把|将|给|为)?{_RENAME_TARGET_ZH}(?:的)?(?:重命名|改名|改(?:一下)?标题|{_TITLE_ZH}(?:改|换|调整|优化|精简))"
+    rf"|(?:重命名|改名)\s*{_RENAME_TARGET_ZH}"
+    rf"|(?:修改|调整|优化|精简)\s*{_RENAME_TARGET_ZH}的?{_TITLE_ZH})",
+    re.IGNORECASE,
+)
 _LITERAL_MEMORY_NAME = re.compile(_MEMORY_NAME, re.IGNORECASE)
 # Object-first Chinese ("知识点整理到记忆里面") and memory-as-instrument
 # ("通过记忆机制进行沉淀") put the action outside the request-prefix grammar.
@@ -133,6 +167,26 @@ def user_quote_occurs(text: str, unquoted: str, quote: str) -> bool:
 
 def declines_memory(text: str) -> bool:
     return _DECLINE_STORAGE.search(unquoted_text(text, keep_memory_names=True)) is not None
+
+
+def restricts_to_project(text: str) -> bool:
+    """Respect an explicit workspace limit even when the proposed audience is broader."""
+    visible = unquoted_text(text)
+    if _NO_CROSS_PROJECT.search(visible):
+        return True
+    return any(not _NEGATED_LIMIT.search(visible[: match.start()]) for match in _PROJECT_ONLY.finditer(visible))
+
+
+def requests_rename(text: str) -> bool:
+    """Require a direction from this user to change a memory title."""
+    visible = unquoted_text(text, keep_memory_names=True)
+    for match in _RENAME_REQUEST.finditer(visible):
+        if _NEGATION_WORD.search(match[0]) or _INDIRECT_REQUEST.match(
+            _SENTENCE_END.split(visible[: match.start()])[-1]
+        ):
+            continue
+        return True
+    return False
 
 
 def _quoted_ranges(text: str) -> tuple[tuple[int, int], ...]:

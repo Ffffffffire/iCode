@@ -205,7 +205,7 @@ class BuddyMemoryCard(Widget):
         matches = (
             tuple(
                 m
-                for m in recall.matches
+                for m in recall.provided
                 if m.memory_id in entries
                 and entries[m.memory_id].state == "active"
                 and entries[m.memory_id].revision == m.revision

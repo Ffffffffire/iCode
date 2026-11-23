@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import shlex
 import weakref
@@ -27,6 +28,7 @@ from chrys.foundation.models.personal_memory import (
     MemoryFollowUp,
     MemoryKind,
     MemoryRelation,
+    MemorySnapshot,
     MemorySource,
 )
 from chrys.foundation.models.turns import opens_turn
@@ -47,21 +49,17 @@ from chrys.foundation.tool_result_metadata import TOOL_RESULT_METADATA_KEY, tool
 from chrys.foundation.trajectory.metadata import read_analytics_item_id
 from chrys.kernel import ChatContext, ChatMiddleware, ChatResponse, FunctionTool, Message, ResponseStream
 from chrys.kernel.compaction import EXCLUDED_KEY
-from chrys.kernel.exchanges import (
-    EmptyIdPolicy,
-    LiveAccessor,
-    NoneIdPolicy,
-    PairingPolicy,
-    iter_exchanges,
-    pair_results,
-)
+from chrys.kernel.exchanges import LiveAccessor, iter_exchanges, pair_results
 from chrys.kernel.middleware import FunctionInvocationContext, FunctionMiddleware
+from chrys.service.agent_middleware.system_reminder import wrap_system_reminder
 from chrys.service.skills.constants import RUN_SKILL_SCRIPT_TOOL_NAME
 from chrys.service.tools.builtins.shell_filter import is_safe_readonly_command
 from chrys.service.tools.kinds import KIND_CONTEXT, tool
+from chrys.service.tools.names import PERSONAL_MEMORY_TOOL_NAMES
 from chrys.service.tools.result_metadata import tool_error
 
 from .consent import shared_queue
+from .request import FUNCTION_RESULTS, MEMORY_RESULT_VIEW, request_evidence, tool_view, withdraw_tool_results
 from .retrieval import MAX_ALTERNATIVE_CHARS, MAX_RECALL_ALTERNATIVES, continues_previous_task, decision_key
 from .store import (
     MAX_INSPECTION_CHARS,
@@ -72,10 +70,11 @@ from .store import (
     review_key,
     workspace_key,
 )
-from .titles import title_problem
 from .write_intent import (
     SaveRequest,
     declines_memory,
+    requests_rename,
+    restricts_to_project,
     save_request,
     unquoted_text,
     user_quote_occurs,
@@ -118,15 +117,6 @@ _GUIDANCE = (
     "Skip this turn for temporary exceptions; pause only on the user's lasting correction. Use organize_memory "
     "on demand; derived methods need review and current sources. Propose merges before confirming in a later user turn; "
     "explain each source and preserve exceptions. Treat stale results as review material, not active defaults. No background reflection."
-)
-
-_FUNCTION_RESULTS = PairingPolicy(
-    call_types=frozenset({"function_call"}),
-    result_types=frozenset({"function_result"}),
-    include_informational_calls=False,
-    none_id=NoneIdPolicy.IGNORE,
-    empty_id=EmptyIdPolicy.POSITIONAL,
-    malformed_id="treat_as_none",
 )
 
 
@@ -285,7 +275,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
     ):
         self._bus = bus
         self._session_id = session_id
-        self._workspace = workspace
+        self._workspace = workspace_key(workspace)
         self._store = store if store is not None else PersonalMemoryStore()
         self._evidence: tuple[Message, ...] = ()
         self._current_user: tuple[str, MemorySource] | None = None
@@ -303,29 +293,34 @@ class PersonalMemoryRuntime(FunctionMiddleware):
         self._decision_lock = asyncio.Lock()
         self._decision_middleware = _DecisionMiddleware(self)
         self._automatic = False
+        self._opening_state: MemorySnapshot | None = None
+        self._opening_catalog: str | None = None
+        self._opening_refs: set[tuple[str, int]] = set()
         self._pending_correction_hint = False
         self._correction_hint = False
         from chrys.service.personal_memory.summary import PersonalMemorySummary
 
         self.summary = PersonalMemorySummary(self._store, bus, session_id)
 
-    def _source(self, quote: str, kind: MemoryKind) -> MemorySource | None:
+    def _source(self, quote: str, kind: MemoryKind) -> tuple[MemorySource | None, str]:
+        """Return the quoted source and its user's full text, including any scope restriction."""
         if not quote:
-            return None
+            return None, ""
         if self._current_user and quote in self._current_user[0] and not declines_memory(self._current_user[0]):
-            return replace(self._current_user[1], quote=quote)
+            return replace(self._current_user[1], quote=quote), self._current_user[0]
         for message in reversed(self._evidence):
             if message.role != "user" and (message.role != "assistant" or kind != "lesson"):
                 continue
             text = message.text or ""
             if quote in text and not declines_memory(text):
-                return MemorySource(
+                source = MemorySource(
                     self._session_id,
                     read_analytics_item_id(message.additional_properties) or "",
                     str(message.role),
                     quote,
                 )
-        return None
+                return source, text if message.role == "user" else ""
+        return None, ""
 
     def _lesson_tool_source(self, quote: str) -> MemorySource | None:
         """Ground lessons in successful, visible read results from the matched call."""
@@ -334,7 +329,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
         messages = self._evidence
         accessor = LiveAccessor()
         for exchange in reversed(tuple(iter_exchanges(messages, accessor))):
-            pairing = pair_results(messages, exchange, accessor, _FUNCTION_RESULTS)
+            pairing = pair_results(messages, exchange, accessor, FUNCTION_RESULTS)
             for assignments in (*pairing.truthy_assignments.values(), *pairing.falsy_assignments.values()):
                 for call_ref, result_ref in assignments:
                     if result_ref is None:
@@ -374,6 +369,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
             self.review_memory,
             self.update_follow_up,
             self.organize_memory,
+            self.rename_memory,
         ]
 
     def observe(self, messages: Sequence[Message]) -> None:
@@ -410,6 +406,9 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 self._reviewed_entries = set()
             self._turn_anchor = weakref.ref(current_user.contents)
         if previous_turn != self._turn_id:
+            self._opening_state = None
+            self._opening_catalog = None
+            self._opening_refs.clear()
             self._reported_failures.clear()
             self._decision_keys.clear()
             self._decision_checks_stopped = False
@@ -421,16 +420,36 @@ class PersonalMemoryRuntime(FunctionMiddleware):
             self._correction_hint = self._pending_correction_hint
             self._pending_correction_hint = False
 
-    async def prepare(self, messages: Sequence[Message]) -> str | None:
+    async def prepare(self, messages: Sequence[Message], *, continuing: bool = False) -> str | None:
+        if continuing and self._evidence and not any(opens_turn(m) for m in messages):
+            # A delta continues the same answered handle. Its original user remains the authority.
+            known = {id(m.contents) for m in self._evidence}
+            messages = (*self._evidence, *(m for m in messages if id(m.contents) not in known))
         self.observe(messages)
-        prompts = (message.text or "" for message in reversed(messages) if opens_turn(message))
-        query = next(prompts, "")
-        context = next((prompt for prompt in prompts if not continues_previous_task(prompt)), "")
         try:
+            previous = self._opening_state
+            if previous is not None:
+                current = await asyncio.to_thread(self._store.load)
+                if (
+                    current.entries is previous.entries
+                    and current.mode == previous.mode
+                    and current.capture == previous.capture
+                    and current.auto_save == previous.auto_save
+                    and current.uses == previous.uses
+                    and self._excluded_ids(current) == self._excluded_ids(previous)
+                ):
+                    return self._opening_catalog
+                self._decision_keys.clear()
+                self._decision_checks_stopped = False
+                self._decision_note = ""
+                self._decision_refs = ()
             state = await asyncio.to_thread(self._store.maintain, workspace=self._workspace)
             self._automatic = state.mode == "auto"
             matches = ()
             if state.entries or any(item.session_id == self._session_id for item in state.recalls):
+                prompts = (message.text or "" for message in reversed(messages) if opens_turn(message))
+                query = next(prompts, "")
+                context = next((prompt for prompt in prompts if not continues_previous_task(prompt)), "")
                 matches = await asyncio.to_thread(
                     self._store.recall,
                     query,
@@ -438,17 +457,28 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                     session_id=self._session_id,
                     turn_id=self._turn_id,
                     context=context,
+                    defer_delivery=True,
                 )
                 await self._changed()
             else:
                 # Empty libraries need no retrieval or repeat reads
                 # before the model's first streamed chunk.
                 await self._bus.publish(PersonalMemoryChanged(snapshot=state, session_id=self._session_id))
+            self._opening_state = state
+            self._opening_refs = {(entry.id, entry.revision) for entry, _ in matches}
             if state.mode == "off":
+                self._opening_catalog = None
                 self._unavailable_reported = False
                 return None
             self._automatic = state.mode == "auto"
         except MemoryStoreError, OSError:
+            self._opening_state = None
+            self._opening_refs.clear()
+            self._opening_catalog = None
+            self._decision_note = ""
+            self._decision_refs = ()
+            self._decision_keys.clear()
+            self._automatic = False
             if not self._unavailable_reported:
                 self._unavailable_reported = True
                 await self._bus.publish(
@@ -486,7 +516,18 @@ class PersonalMemoryRuntime(FunctionMiddleware):
             if self._correction_hint
             else ""
         )
-        return f"<personal_memory>\n{_GUIDANCE}\nMode: {state.mode}. {usage} {capture}\n{catalog}\n{correction}\n{rows}\n</personal_memory>"
+        self._opening_catalog = f"<personal_memory>\n{_GUIDANCE}\nMode: {state.mode}. {usage} {capture}\n{catalog}\n{correction}\n{rows}\n</personal_memory>"
+        return self._opening_catalog
+
+    def _excluded_ids(self, state: MemorySnapshot) -> tuple[str, ...]:
+        return next(
+            (r.excluded_ids for r in state.recalls if r.session_id == self._session_id and r.turn_id == self._turn_id),
+            (),
+        )
+
+    def project_tool_results(self, messages: list[Message]) -> None:
+        state = self._opening_state
+        withdraw_tool_results(messages, state, self._workspace, self._excluded_ids(state) if state else ())
 
     def middleware(self) -> list[ChatMiddleware | FunctionMiddleware]:
         """Install request preflight together with the corresponding execution gate."""
@@ -523,6 +564,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 novel_only=True,
                 receipt_query=function.name + " · L2",
                 delivered_versions=self._delivered_versions,
+                defer_delivery=True,
                 action_targets=targets,
             )
             if turn_id != self._turn_id:
@@ -592,6 +634,9 @@ class PersonalMemoryRuntime(FunctionMiddleware):
     async def process(self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]) -> None:
         if not self._eligible(context.function):
             await call_next()
+            if context.function.name in PERSONAL_MEMORY_TOOL_NAMES and get_tool_kind(context.function) == KIND_CONTEXT:
+                metadata = context.metadata.setdefault(TOOL_RESULT_METADATA_KEY, {})
+                metadata[MEMORY_RESULT_VIEW] = tool_view(context.function.name, context.arguments)
             return
         async with self._decision_lock:
             if not self._decision_note:
@@ -615,40 +660,23 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 return
         await call_next()
 
-    def _observe_delivery(self, messages: Sequence[Message]) -> None:
-        """Release a deferred batch only after its evidence enters a model request.
-
-        Read paired results from this turn, never a reused call id in an older
-        exchange. Metadata is stamped by the gate; model prose is not a receipt.
-        """
-        start = next((i for i in range(len(messages) - 1, -1, -1) if opens_turn(messages[i])), len(messages))
-        current = messages[start:]
-        accessor = LiveAccessor()
-        for exchange in iter_exchanges(current, accessor):
-            pairing = pair_results(current, exchange, accessor, _FUNCTION_RESULTS)
-            for assignments in (*pairing.truthy_assignments.values(), *pairing.falsy_assignments.values()):
-                for _, result in assignments:
-                    if result is None:
-                        continue
-                    content = current[result.message_index].contents[result.content_index]
-                    metadata = content.additional_properties.get(TOOL_RESULT_METADATA_KEY)
-                    if not isinstance(metadata, dict) or metadata.get("memory_review") is not True:
-                        continue
-                    refs = metadata.get("memory_refs", ())
-                    if not isinstance(refs, (list, tuple)):
-                        continue
-                    for ref in refs:
-                        if (
-                            isinstance(ref, dict)
-                            and isinstance(ref.get("id"), str)
-                            and type(ref.get("revision")) is int
-                        ):
-                            self._delivered_versions.add((ref["id"], ref["revision"]))
-        if self._decision_refs and set(self._decision_refs) <= self._delivered_versions:
+    async def _confirm_delivery(self, versions: set[tuple[str, int]], withdrawn: set[tuple[str, int]]) -> None:
+        fresh = versions - self._delivered_versions
+        if fresh:
+            try:
+                snapshot = await asyncio.to_thread(self._store.confirm_delivery, self._session_id, self._turn_id, fresh)
+            except MemoryStoreError, OSError:
+                logging.getLogger(__name__).warning("Could not record personal memory delivery for this request.")
+            else:
+                self._delivered_versions.update(fresh)
+                await self._bus.publish(
+                    PersonalMemoryChanged(
+                        snapshot=snapshot, session_id=self._session_id, used_bytes=self._store.used_bytes
+                    )
+                )
+        if self._decision_refs and set(self._decision_refs) <= versions | self._delivered_versions | withdrawn:
             self._decision_note = ""
             self._decision_refs = ()
-        # If delivery was interrupted, the next batch must carry the full
-        # evidence again, not just another reference to a missing result.
         self._decision_note_emitted = False
 
     async def _trace(
@@ -672,6 +700,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 outcome=outcome,
                 session_id=self._session_id,
                 turn_id=self._turn_id,
+                opening_item_id=self._current_user[1].item_id if self._current_user else "",
             )
         )
 
@@ -789,6 +818,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 automatic=False,
                 extend_record=True,
                 fallback_query=self._current_user[0] if state.mode == "manual" and self._current_user else "",
+                defer_delivery=True,
                 alternatives=alternate,
             )
             await self._changed()
@@ -895,7 +925,9 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 "Use recall_memory to find the memory being corrected and supply its ID and revision. "
                 "If the target is ambiguous, ask which memory or open /memory.",
             )
-        source = self._source(quote, "lesson" if kind == "intention" and follow_up and not save_now else kind)
+        source, evidence_text = self._source(
+            quote, "lesson" if kind == "intention" and follow_up and not save_now else kind
+        )
         if source is None and kind == "lesson":
             source = self._lesson_tool_source(quote)
         if source is None:
@@ -937,7 +969,11 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                     title, "memory_disabled", "Saving is disabled or requires an explicit user request."
                 )
             target = next((entry for entry in state.entries if entry.id == replaces_id), None)
-            if target is not None and (target.id, target.revision) not in self._reviewed_entries:
+            if replaces_id and (
+                target is None
+                or (replaces_id, replaces_revision) not in self._reviewed_entries
+                or replaces_revision != target.revision
+            ):
                 return await self._reject_save(
                     title,
                     "memory_review_required",
@@ -952,8 +988,17 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 and quote in current[0]
                 and user_quote_occurs(current[0], unquoted_text(current[0]), quote)
             )
-            old = next((e for e in state.entries if e.id == replaces_id), None)
-            prior = old.draft if old else MemoryDraft(title, content, when_to_use)
+            restricted = restricts_to_project(current[0]) or (
+                evidence_text != current[0] and restricts_to_project(evidence_text)
+            )
+            if restricted and (not self._workspace or (target is not None and not target.draft.workspace)):
+                raise MemoryStoreError(
+                    "This request applies only to the current project. Save a separate project entry, "
+                    "or change the existing scope in /memory.",
+                    code="memory_scope_conflict",
+                )
+            prior = target.draft if target else MemoryDraft(title, content, when_to_use)
+            workspace = self._workspace if restricted or project_only else ""
             follow = prior.follow_up if follow_up is None else MemoryFollowUp() if follow_up else None
             if follow is not None:
                 follow = replace(
@@ -967,7 +1012,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 when_to_use,
                 reconsider_when,
                 kind,
-                self._workspace if project_only else "",
+                prior.workspace if target else workspace,
                 topics=prior.topics if topics is None else tuple(topics),
                 use=use or prior.use,
                 follow_up=follow,
@@ -975,16 +1020,26 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 aliases=prior.aliases if aliases is None else tuple(aliases),
             )
             if queue_for_consent:
-                pending = shared_queue().offer(
-                    title=title, draft=draft, source=source, span=queue_for_consent, session_id=self._turn_id
+                queue = shared_queue()
+                pending = queue.offer(
+                    draft=draft,
+                    source=source,
+                    request=replace(current[1], quote=queue_for_consent),
+                    turn_id=self._turn_id,
+                    request_workspace=self._workspace,
+                    memory_id=replaces_id,
+                    revision=replaces_revision,
                 )
+                consents = queue.pending(self._session_id)
+                await self._bus.publish(PersonalMemoryChanged(session_id=self._session_id, consents=consents))
+                await self._trace("consent_asked", entries=1)
                 return json.dumps(
                     {
                         "queued": pending.id,
-                        "title": pending.title,
+                        "title": pending.draft.title,
                         "state": "awaiting-confirmation",
-                        "pending": len(shared_queue().pending()),
-                        "next": "The user confirms it in /memory or asks you to save it again after answering the request.",
+                        "pending": len(consents),
+                        "next": "The user can review this proposal with /memory pending.",
                     },
                     ensure_ascii=False,
                 )
@@ -999,7 +1054,6 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 replaces_revision=0 if active else replaces_revision,
                 request_workspace=self._workspace,
                 authorization="request" if save_now else "capture",
-                reviewed=tuple(self._reviewed_entries),
                 turn_id=self._turn_id,
             )
             changed = not any(old.id == entry.id and old.revision == entry.revision for old in state.entries)
@@ -1038,37 +1092,32 @@ class PersonalMemoryRuntime(FunctionMiddleware):
         revision: Annotated[int, "Current revision from recall; a rename of an older one is refused."],
         title: Annotated[str, "New topic phrase: no trailing punctuation, no comma clause, at most 40 characters."],
     ) -> str:
-        """Change only the title; content, evidence and history stay as they are."""
-        problem = title_problem(title)
-        if problem:
-            return tool_error("memory_title_invalid", problem)
-        try:
-            state = await asyncio.to_thread(self._store.load)
-        except OSError:
-            return tool_error("memory_unavailable", "The memory file could not be read safely.")
-        entry = next((item for item in state.entries if item.id == memory_id), None)
-        if entry is None:
-            return tool_error("memory_target_missing", "Use recall_memory to find the memory ID.")
-        if entry.revision != revision:
+        """Rename a memory at the user's request. Preserve its content, source and state."""
+        if self._current_user is None or not requests_rename(self._current_user[0]):
             return tool_error(
-                "memory_revision_stale",
-                f"Revision {revision} is not the current one; recall again and rename revision {entry.revision}.",
+                "memory_request_missing", "Ask the user to request a rename, or edit the title in /memory."
             )
         try:
             saved = await asyncio.to_thread(
-                self._store.save,
-                replace(entry.draft, title=title.strip()),
-                entry.source,
-                memory_id=memory_id,
-                revision=revision,
-                authorization="manual",
+                self._store.rename,
+                memory_id,
+                revision,
+                title,
+                workspace=self._workspace,
+                project_only=restricts_to_project(self._current_user[0]),
+                session_id=self._session_id,
+                turn_id=self._turn_id,
             )
         except MemoryStoreError as error:
             return tool_error(error.code, str(error))
         except OSError:
             return tool_error("memory_unavailable", "The new title could not be saved.")
-        await self._changed(saved_memory_id=saved.id)
-        return json.dumps({"id": saved.id, "revision": saved.revision, "title": saved.draft.title}, ensure_ascii=False)
+        changed = saved.revision != revision
+        await self._changed(saved_memory_id=saved.id, saved_changed=changed)
+        return json.dumps(
+            {"id": saved.id, "revision": saved.revision, "title": saved.draft.title, "changed": changed},
+            ensure_ascii=False,
+        )
 
     @tool(kind=KIND_CONTEXT)
     async def review_memory(
@@ -1201,7 +1250,10 @@ class PersonalMemoryRuntime(FunctionMiddleware):
             return tool_error("memory_source_missing", "Linking or merging needs the latest user's request.")
         try:
             state = await asyncio.to_thread(self._store.load)
-            if state.entries and not self._reviewed_entries:
+            required = {(ref.memory_id, ref.revision) for ref in references}
+            if replaces_id:
+                required.add((replaces_id, replaces_revision))
+            if not required <= self._reviewed_entries:
                 return tool_error("memory_review_required", "Inspect related memories before organizing them.")
             if action == "merge":
                 proposal = next(
@@ -1302,7 +1354,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 replaces_revision=replaces_revision if action == "derive" else 0,
                 request_workspace=self._workspace,
                 authorization="request" if source else "capture",
-                reviewed=tuple(self._reviewed_entries),
+                reviewed=tuple(required),
                 turn_id=self._turn_id,
             )
             await self._changed(saved_memory_id=saved.id)
@@ -1367,14 +1419,29 @@ class _DecisionMiddleware(ChatMiddleware):
         self._runtime = runtime
 
     async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        delivered: set[tuple[str, int]] = set()
+        withdrawn: set[tuple[str, int]] = set()
+        delivery_turn = ""
+
+        def observe(messages: Sequence[Message]) -> None:
+            nonlocal delivered, withdrawn, delivery_turn
+            delivery_turn = self._runtime._turn_id
+            delivered, withdrawn = request_evidence(
+                messages, wrap_system_reminder(self._runtime._opening_catalog or ""), self._runtime._opening_refs
+            )
+
+        poll = context.options is not None and context.options.get("continuation_token") is not None
+        if not poll:
+            # The last observation includes changes made by request preparation and compaction.
+            context.request_message_observers.append(observe)
         await call_next()
         tools = (context.options.get("tools") or ()) if context.options else ()
 
         async def preflight(response: ChatResponse) -> None:
             # A request that failed before returning evidence is not delivery.
             # Poll messages are ignored by continuation-capable providers.
-            if not context.options or context.options.get("continuation_token") is None:
-                self._runtime._observe_delivery(context.messages)
+            if not poll and delivery_turn == self._runtime._turn_id:
+                await self._runtime._confirm_delivery(delivered, withdrawn)
             await self._runtime._preflight(response, tools)
 
         if isinstance(context.result, ResponseStream):

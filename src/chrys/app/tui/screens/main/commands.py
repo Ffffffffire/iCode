@@ -122,7 +122,6 @@ _DESCRIPTION_MEMORY = msg("tui.commands.description.memory", fallback="Manage pe
 _DESCRIPTION_MEMORY_ADD = msg("tui.commands.description.memory_add", fallback="Append one line to personal memory")
 _MEMORY_ADD_USAGE = msg("tui.commands.memory_add.usage", fallback="Usage: /memory add <text>")
 MEMORY_ADD_USAGE = _MEMORY_ADD_USAGE
-MEMORY_ADD_SAVED = msg("tui.commands.memory_add.saved", fallback="Saved to personal memory")
 MEMORY_ADD_TOO_LONG = msg("tui.commands.memory_add.too_long", fallback="Keep the memory text under 600 characters")
 _MAN_MEMORY_BODY = msg(
     "tui.man.memory.body",

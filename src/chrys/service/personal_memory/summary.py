@@ -19,7 +19,7 @@ from chrys.kernel import Message
 from chrys.service.context.compaction.summary_extension import PreparedSummary
 from chrys.service.personal_memory.store import MemoryStoreError, PersonalMemoryStore
 
-from .write_intent import declines_memory, unquoted_text, user_quote_occurs
+from .write_intent import declines_memory, restricts_to_project, unquoted_text, user_quote_occurs
 
 _log = logging.getLogger(__name__)
 _HEADING = "\n## Personal memory suggestions\n"
@@ -101,7 +101,7 @@ class PersonalMemorySummary:
                 (
                     identity
                     for user_text, unquoted, identity in evidence
-                    if user_quote_occurs(user_text, unquoted, quote)
+                    if user_quote_occurs(user_text, unquoted, quote) and not restricts_to_project(user_text)
                 ),
                 "",
             )

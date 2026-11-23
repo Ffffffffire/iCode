@@ -14,7 +14,7 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.personal_memory import MemoryDraft, MemorySource
 from chrys.kernel import Message
 from chrys.service.personal_memory.runtime import PersonalMemoryRuntime
-from chrys.service.personal_memory.store import MemoryStoreError, PersonalMemoryStore
+from chrys.service.personal_memory.store import MemoryStoreError, PersonalMemoryStore, workspace_key
 
 PREFERENCE = "I prefer dense diagrams for technical slides."
 
@@ -24,6 +24,85 @@ def _runtime(tmp_path: Path):
     runtime = PersonalMemoryRuntime(bus=EventBus(), session_id="current", workspace=str(tmp_path), store=store)
     runtime.observe([Message("user", [PREFERENCE])])
     return runtime, store
+
+
+@pytest.mark.parametrize(
+    ("scope", "restricted"),
+    [
+        ("for this project only", True),
+        ("only in this repository", True),
+        ("a project-only preference", True),
+        ("do not apply this across projects", True),
+        ("仅限当前项目", True),
+        ("只对本仓库生效", True),
+        ("不要跨项目使用", True),
+        ("别在其他项目用", True),
+        ('the example says "for this project only"', False),
+        ("not only for this project", False),
+        ("不限于本项目，可跨项目使用", False),  # noqa: RUF001 - verbatim user punctuation
+        ("across projects", False),
+    ],
+)
+async def test_model_scope_cannot_widen_an_explicit_project_restriction(tmp_path: Path, scope: str, restricted: bool):
+    runtime, store = _runtime(tmp_path)
+    runtime.observe([Message("user", [f"Remember: prefer dense diagrams, {scope}."])])
+    receipt = json.loads(
+        await runtime.propose_memory(
+            "Slides",
+            "Prefer dense diagrams",
+            "Technical slides",
+            "prefer dense diagrams",
+            kind="preference",
+            save_now=True,
+            project_only=False,
+        )
+    )
+    (entry,) = store.load().entries
+    assert entry.draft.workspace == (workspace_key(str(tmp_path)) if restricted else "")
+    matches = store.recall(receipt["id"], str(tmp_path / "another"), automatic=False, record=False)
+    assert bool(matches) is not restricted
+
+
+async def test_followup_save_preserves_the_scope_of_the_original_user_evidence(tmp_path: Path):
+    runtime, store = _runtime(tmp_path)
+    runtime.observe(
+        [
+            Message("user", ["For this project only: prefer dense diagrams."]),
+            Message("assistant", ["Understood."]),
+            Message("user", ["Remember that preference."]),
+        ]
+    )
+    receipt = await runtime.propose_memory(
+        "Slides",
+        "Prefer dense diagrams",
+        "Technical slides",
+        "prefer dense diagrams",
+        kind="preference",
+        save_now=True,
+        project_only=False,
+    )
+    assert not receipt.startswith("Error:"), receipt
+    assert store.load().entries[0].draft.workspace == workspace_key(str(tmp_path))
+
+
+async def test_project_only_correction_does_not_change_a_personal_entry(tmp_path: Path):
+    runtime, store = _runtime(tmp_path)
+    old = store.save(MemoryDraft("Slides", "Use diagrams", "Talks", kind="preference"), MemorySource())
+    runtime.observe([Message("user", ["Update this memory: prefer dense diagrams, for this project only."])])
+    await runtime.recall_memory(old.id, for_update=True)
+    receipt = await runtime.propose_memory(
+        "Slides",
+        "Prefer dense diagrams",
+        "Talks",
+        "prefer dense diagrams",
+        kind="preference",
+        replaces_id=old.id,
+        replaces_revision=old.revision,
+        project_only=False,
+        save_now=True,
+    )
+    assert receipt.startswith("Error:") and "project" in receipt
+    assert store.load().entries == (old,)
 
 
 @pytest.mark.parametrize(

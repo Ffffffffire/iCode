@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
 from chrys.foundation.events.bus import EventBus
+from chrys.foundation.models.personal_memory import MemoryDraft, MemorySource
 from chrys.kernel import Message
-from chrys.service.personal_memory.runtime import PersonalMemoryRuntime
+from chrys.service.personal_memory.runtime import MemoryReference, PersonalMemoryRuntime
 from chrys.service.personal_memory.store import PersonalMemoryStore
 
 
@@ -91,6 +93,46 @@ async def test_replacing_an_uninspected_entry_is_refused(tmp_path) -> None:
         source_quote="再改一下这条",
     )
     assert result.startswith("Error:") and "for_update" in result
+
+
+async def test_editing_an_unrelated_inspected_entry_does_not_block_the_target(tmp_path) -> None:
+    runtime, store = _runtime(tmp_path)
+    target = store.save(MemoryDraft("Rollback", "Run a rollback drill", "Deployment"), MemorySource())
+    unrelated = store.save(MemoryDraft("Decks", "Use vector art", "Design"), MemorySource())
+    _observe(runtime, "Update this memory: verify rollback on staging first.")
+    await runtime.recall_memory(target.id, for_update=True)
+    await runtime.recall_memory(unrelated.id, for_update=True)
+    PersonalMemoryStore(store.path).save(
+        replace(unrelated.draft, title="Slides"), unrelated.source, memory_id=unrelated.id, revision=unrelated.revision
+    )
+    result = await runtime.propose_memory(
+        "Rollback",
+        "Verify rollback on staging first",
+        "Deployment",
+        "verify rollback on staging first",
+        save_now=True,
+        replaces_id=target.id,
+        replaces_revision=target.revision,
+    )
+    assert json.loads(result)["revision"] == target.revision + 1
+
+
+async def test_organizing_requires_inspection_of_each_source_it_uses(tmp_path) -> None:
+    runtime, store = _runtime(tmp_path)
+    first = store.save(MemoryDraft("Rollback", "Practice rollback", "Release rehearsal"), MemorySource())
+    second = store.save(MemoryDraft("Staging", "Check staging first", "Migration"), MemorySource())
+    other = store.save(MemoryDraft("Slides", "Use diagrams", "Presentation"), MemorySource())
+    refs = [MemoryReference(memory_id=item.id, revision=item.revision) for item in (first, second)]
+    direction = "Link these release checks."
+    _observe(runtime, direction)
+    await runtime.recall_memory(first.id, for_update=True)
+    await runtime.recall_memory(other.id, for_update=True)
+    result = await runtime.organize_memory("link", refs, "Staging provides rehearsal evidence", source_quote=direction)
+    assert result.startswith("Error:") and not store.load().entries[0].draft.relations
+    await runtime.recall_memory(second.id, for_update=True)
+    store.save(replace(other.draft, title="Charts"), other.source, memory_id=other.id, revision=other.revision)
+    result = await runtime.organize_memory("link", refs, "Staging provides rehearsal evidence", source_quote=direction)
+    assert json.loads(result)["relations"][0]["memory_id"] == second.id
 
 
 async def test_an_inspected_entry_can_be_replaced_without_inspecting_again(tmp_path) -> None:

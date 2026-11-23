@@ -72,3 +72,26 @@ async def test_without_a_recording_scope_nothing_is_written() -> None:
     recorder = _Double(None)
     await recorder(PersonalMemoryTrace(kind="save_committed", session_id="s"))
     assert sink.drafts == []
+
+
+@pytest.mark.parametrize("opening_id", ["a" * 32, "some user-provided words"])
+async def test_delayed_confirmation_keeps_its_recording_turn_and_links_only_a_valid_opening_item(
+    opening_id: str,
+) -> None:
+    sink = _Sink()
+    recorder = _Double(TrajectoryContext(sink=sink, session_id="s", actor=main_actor("s"), turn_id="later"))  # type: ignore[arg-type]
+    await recorder(
+        PersonalMemoryTrace(
+            kind="consent_resolved",
+            outcome="confirmed",
+            turn_id="memory-local-id",
+            opening_item_id=opening_id,
+            session_id="s",
+        )
+    )
+    (draft,) = sink.drafts
+    assert draft.turn_id == "later"
+    expected = {"code": "", "view": "", "entries": 0, "characters": 0, "outcome": "confirmed"}
+    if opening_id == "a" * 32:
+        expected["opening_item_id"] = opening_id
+    assert draft.payload == expected

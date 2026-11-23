@@ -139,6 +139,7 @@ async def test_main_conversations_exclude_context_management_from_shared_runtime
             names = [tool.name for tool in runtime.agent.default_options["tools"]]
             assert names[-1] == "example_extension"
             assert names.count("recall_memory") == 1
+            assert names.count("rename_memory") == 1
         assert first.injection is not second.injection
         assert first.validation is not second.validation
         assert first.context is not second.context
@@ -267,6 +268,7 @@ async def test_real_build_preserves_main_child_model_context_approval_and_chat_i
             "review_memory",
             "update_follow_up",
             "organize_memory",
+            "rename_memory",
         ]
         assert "read_file" in child_names
         assert (
@@ -281,6 +283,7 @@ async def test_real_build_preserves_main_child_model_context_approval_and_chat_i
                 "review_memory",
                 "update_follow_up",
                 "organize_memory",
+                "rename_memory",
             }
             & child_names
         )

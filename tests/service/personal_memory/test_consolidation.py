@@ -153,6 +153,18 @@ async def test_conversation_confirmation_requires_an_existing_proposal_and_a_lat
     assert premature.startswith("Error:")
     runtime.observe([Message("user", ["Confirm the proposed consolidation."])])
     await runtime.recall_memory("technical slides", for_update=True)
+    PersonalMemoryStore(store.path).configure("off", False)
+    disabled = await runtime.organize_memory(
+        "merge",
+        refs,
+        "User approved",
+        replaces_id=result["id"],
+        replaces_revision=1,
+        source_quote="Confirm the proposed consolidation.",
+    )
+    assert disabled.startswith("Error:") and "disabled" in disabled
+    assert all(e.revision == 1 for e in store.load().entries)
+    store.configure("auto", False)
     confirmed = json.loads(
         await runtime.organize_memory(
             "merge",

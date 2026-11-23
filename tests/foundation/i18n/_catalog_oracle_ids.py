@@ -27,7 +27,6 @@ _message_ids: set[str | tuple[str, str]] = {
     "tui.chat.interrupted_rollback_button",
     "tui.commands.description.memory",
     "tui.commands.description.memory_add",
-    "tui.commands.memory_add.saved",
     "tui.commands.memory_add.too_long",
     "tui.commands.memory_add.usage",
     "tui.man.memory.body",

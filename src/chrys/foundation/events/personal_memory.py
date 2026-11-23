@@ -16,15 +16,38 @@ from chrys.foundation.models.personal_memory import (
     MemoryMode,
     MemoryRevision,
     MemorySnapshot,
+    MemorySource,
     MemoryState,
 )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PendingConsent:
+    """One immutable proposal as shown to the user and applied on confirmation."""
+
+    id: str
+    draft: MemoryDraft
+    source: MemorySource
+    request: MemorySource
+    turn_id: str
+    request_workspace: str
+    memory_id: str
+    revision: int
+    created_at: float
+
+    @property
+    def reference_ids(self) -> set[str]:
+        ids = {relation.memory_id for relation in self.draft.relations}
+        if self.memory_id:
+            ids.add(self.memory_id)
+        return ids
 
 
 @dataclass(kw_only=True)
 class PersonalMemoryTrace(Event):
     """One memory tool outcome, recorded in the trajectory by whoever owns the recorder.
 
-    Payload fields carry counts and codes only; titles and bodies never leave the store.
+    The recorder accepts outcome metadata and an optional opening message ID.
     """
 
     kind: Literal["save_committed", "save_rejected", "recall_served", "consent_asked", "consent_resolved"] = (
@@ -36,6 +59,7 @@ class PersonalMemoryTrace(Event):
     characters: int = 0
     outcome: str = ""
     turn_id: str = ""
+    opening_item_id: str = ""
 
 
 @dataclass(kw_only=True)
@@ -87,4 +111,4 @@ class PersonalMemoryChanged(Event):
     used_bytes: int = 0
     history: tuple[MemoryActivity, ...] | None = None
     revisions: tuple[MemoryRevision, ...] | None = None
-    consents: tuple[tuple[str, str], ...] | None = None
+    consents: tuple[PendingConsent, ...] | None = None

@@ -339,6 +339,7 @@ async def test_build_rejects_mcp_chrys_name_collision_and_rolls_back() -> None:
         "review_memory",
         "update_follow_up",
         "organize_memory",
+        "rename_memory",
     } <= reserved_names
     mcp_mock.disconnect_all.assert_awaited_once()
 

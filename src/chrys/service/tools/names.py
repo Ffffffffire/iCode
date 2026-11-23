@@ -6,6 +6,18 @@ from __future__ import annotations
 
 from chrys.foundation.platform import get_platform
 
+PERSONAL_MEMORY_TOOL_NAMES = frozenset(
+    {
+        "recall_memory",
+        "propose_memory",
+        "pause_memory",
+        "review_memory",
+        "update_follow_up",
+        "organize_memory",
+        "rename_memory",
+    }
+)
+
 _FIXED_CHRYS_TOOL_NAMES = frozenset(
     {
         # Built-in tools.
@@ -24,13 +36,7 @@ _FIXED_CHRYS_TOOL_NAMES = frozenset(
         "compress_context",
         "list_compressed_contexts",
         "recall_context",
-        # Personalized memory tools contributed by the main conversation.
-        "recall_memory",
-        "propose_memory",
-        "pause_memory",
-        "review_memory",
-        "update_follow_up",
-        "organize_memory",
+        *PERSONAL_MEMORY_TOOL_NAMES,
         # Skill tools contributed at run time.
         "load_skill",
         "read_skill_resource",

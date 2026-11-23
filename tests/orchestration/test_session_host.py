@@ -655,6 +655,7 @@ async def test_session_host_hides_ask_user_from_noninteractive_model(monkeypatch
         "review_memory",
         "update_follow_up",
         "organize_memory",
+        "rename_memory",
     ]
     assert list(host.engine.current.manifest.tool_names) == [
         "guarded_echo",
@@ -664,6 +665,7 @@ async def test_session_host_hides_ask_user_from_noninteractive_model(monkeypatch
         "review_memory",
         "update_follow_up",
         "organize_memory",
+        "rename_memory",
     ]
 
 

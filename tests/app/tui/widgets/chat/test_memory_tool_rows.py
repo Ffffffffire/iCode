@@ -16,7 +16,7 @@ from chrys.app.tui.widgets.chat.tool_call import ToolGroup, ToolGroupTitle
 from chrys.foundation.i18n import Localizer
 from chrys.foundation.tool_kinds import KIND_CONTEXT, KIND_MCP, TOOL_CALL_KIND_METADATA_KEY
 from chrys.foundation.tool_result_metadata import TOOL_RESULT_METADATA_KEY
-from tests.support.tui_helpers import ChatPanelApp, resize_when_settled
+from tests.support.tui_helpers import ChatPanelApp, open_process_for, resize_when_settled
 from tests.support.waiting import wait_for
 
 
@@ -90,7 +90,7 @@ def test_invalid_receipt_does_not_claim_success() -> None:
 async def test_memory_receipt_reaches_live_and_replayed_folded_rows(replay: bool) -> None:
     args = {"title": "Diagrams [dense]"}
     receipt = json.dumps({"state": "candidate", "changed": True})
-    async with ChatPanelApp(fold_finished_turns=lambda: True).run_test(size=(100, 24)) as pilot:
+    async with ChatPanelApp().run_test(size=(100, 24)) as pilot:
         panel = pilot.app.query_one(ChatPanel)
         if replay:
             await panel.replay_history(
@@ -141,6 +141,7 @@ async def test_memory_failures_stay_visible_in_narrow_folded_group() -> None:
         await panel.add_tool_start("w", "propose_memory", KIND_CONTEXT, args={"title": "Technical slides"})
         await panel.add_tool_result("w", "propose_memory", "Error: stale revision")
         await panel.add_agent_message("Please review the correction.")
+        open_process_for(panel.query_one(ToolGroup))
         title = panel.query_one(ToolGroupTitle)
         await wait_for(lambda: "1 failed" in title.render().plain, pilot=pilot, description="failed memory write count")
         assert "memory lookup" in title.render().plain
@@ -172,7 +173,7 @@ async def test_replayed_memory_deferral_never_claims_a_file_was_written(count: i
         }
         for i in range(count)
     ]
-    async with ChatPanelApp(fold_finished_turns=lambda: True).run_test(size=(100, 24)) as pilot:
+    async with ChatPanelApp().run_test(size=(100, 24)) as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.replay_history(
             [
@@ -188,6 +189,7 @@ async def test_replayed_memory_deferral_never_claims_a_file_was_written(count: i
         assert "deferred" in title.render().plain.lower()
         assert "Wrote" not in title.render().plain
         assert "edited" not in " ".join(group.tool_tally.action_words(Localizer("en")))
+        open_process_for(group)
         group.collapsed = False
         await wait_for(lambda: bool(group.query("#tc-body")), pilot=pilot)
         assert not group.query("#ft-panel")

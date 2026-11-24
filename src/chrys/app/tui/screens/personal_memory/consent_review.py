@@ -31,8 +31,8 @@ if TYPE_CHECKING:
     from chrys.foundation.i18n import MessageRef
 
 
-class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[None]):
-    """List waiting proposals; confirm or drop them in one action."""
+class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[bool | None]):
+    """Review the displayed proposals. A true result opens the candidate library."""
 
     DEFAULT_CSS = """
     ConsentReviewScreen { align: center middle; }
@@ -44,6 +44,7 @@ class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[None]):
     ConsentReviewScreen #consent-list { height: auto; max-height: 18; }
     ConsentReviewScreen .consent-row { padding: 0 0 1 0; }
     ConsentReviewScreen #consent-actions { height: auto; padding-top: 1; }
+    ConsentReviewScreen .row-actions { height: auto; }
     ConsentReviewScreen #consent-empty { color: $text-muted; }
     """
 
@@ -54,17 +55,21 @@ class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[None]):
         *INSERT_CLIPBOARD_BINDINGS,
     ]
 
-    def __init__(self, *, bus: EventBus, session_id: str) -> None:
+    def __init__(self, *, bus: EventBus, session_id: str, workspace: str = "", candidate_count: int = 0) -> None:
         super().__init__()
         self._bus = bus
         self._session_id = session_id
+        self._workspace = workspace
+        self._candidate_count = candidate_count
         self._shown: tuple[PendingConsent, ...] = ()
 
     def _text(self, message: MessageRef) -> str:
         return render_str(widget_localizer(self), message)
 
     async def on_mount(self) -> None:
-        request = PersonalMemoryCommand(session_id=self._session_id, action="consent_list")
+        request = PersonalMemoryCommand(
+            session_id=self._session_id, action="consent_list", review_workspace=self._workspace
+        )
 
         async def receive(event: PersonalMemoryChanged) -> None:
             if event.request_id == request.event_id and event.session_id == self._session_id:
@@ -77,6 +82,8 @@ class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[None]):
             await self._bus.unsubscribe(PersonalMemoryChanged, receive)
         if self._shown:
             await self.recompose()
+        elif self._candidate_count:
+            self.dismiss(True)
 
     def compose(self) -> ComposeResult:
         waiting = self._shown
@@ -89,9 +96,22 @@ class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[None]):
                 yield empty
                 for index, item in enumerate(waiting, start=1):
                     yield self._row(item, index)
+                    if len(waiting) > 1:
+                        with HorizontalGroup(classes="row-actions"):
+                            yield Button(Text(self._text(m.SAVE.bind())), id=f"save-{item.id}", compact=True)
+                            yield Button(
+                                Text(self._text(m.CONSENT_DISCARD.bind())), id=f"discard-{item.id}", compact=True
+                            )
             with HorizontalGroup(id="consent-actions"):
-                yield Button(Text(self._text(m.CONSENT_SAVE_ALL.bind())), id="consent-confirm", variant="primary")
-                yield Button(Text(self._text(m.CONSENT_DROP_ALL.bind())), id="consent-decline")
+                if waiting:
+                    yield Button(Text(self._text(m.CONSENT_SAVE_ALL.bind())), id="consent-confirm", variant="primary")
+                    yield Button(Text(self._text(m.CONSENT_DROP_ALL.bind())), id="consent-decline")
+            if self._candidate_count:
+                yield Button(
+                    Text(self._text(m.CONSENT_CANDIDATES.bind(pending=self._candidate_count))),
+                    id="consent-candidates",
+                    compact=True,
+                )
 
     def _row(self, item: PendingConsent, index: int) -> Static:
         draft = item.draft
@@ -100,6 +120,11 @@ class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[None]):
         body.append(sanitize_source_text(draft.title), style="bold")
         scope = m.PROJECT if draft.workspace else m.PERSONAL
         body.append(" · " + self._text(scope.bind()), style="dim")
+        if item.request.session_id != self._session_id:
+            body.append(
+                " · " + self._text(m.CONSENT_ORIGIN.bind(session=sanitize_source_text(item.request.session_id))),
+                style="dim",
+            )
         if item.memory_id:
             body.append("\n" + self._text(m.REPLACEMENT.bind(title=f"{item.memory_id} v{item.revision}")), style="dim")
         body.append("\n")
@@ -123,16 +148,35 @@ class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[None]):
     async def action_decline_all(self) -> None:
         await self._answer(accept=False)
 
-    async def _answer(self, *, accept: bool) -> None:
-        for item in self._shown:
-            await self._bus.publish(
-                PersonalMemoryCommand(
-                    session_id=self._session_id,
-                    action="consent_confirm" if accept else "consent_decline",
-                    consent_id=item.id,
-                )
+    async def _answer(self, *, accept: bool, consent_id: str = "") -> None:
+        commands = [
+            PersonalMemoryCommand(
+                session_id=self._session_id,
+                action="consent_confirm" if accept else "consent_decline",
+                consent_id=item.id,
+                review_workspace=self._workspace,
             )
-        self.dismiss(None)
+            for item in self._shown
+            if not consent_id or item.id == consent_id
+        ]
+        targets = {command.event_id: command.consent_id for command in commands}
+        resolved: set[str] = set()
+
+        async def receive(event: PersonalMemoryChanged) -> None:
+            if event.request_id in targets and (not event.error or event.error_code == "memory_consent_missing"):
+                resolved.add(targets[event.request_id])
+
+        await self._bus.subscribe(PersonalMemoryChanged, receive)
+        try:
+            for command in commands:
+                await self._bus.publish(command)
+        finally:
+            await self._bus.unsubscribe(PersonalMemoryChanged, receive)
+        self._shown = tuple(item for item in self._shown if item.id not in resolved)
+        if self._shown:
+            await self.recompose()
+        else:
+            self.dismiss(None)
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
@@ -140,3 +184,9 @@ class ConsentReviewScreen(InsertClipboardScreenMixin, ModalScreen[None]):
             await self.action_confirm_all()
         elif event.button.id == "consent-decline":
             await self.action_decline_all()
+        elif event.button.id == "consent-candidates":
+            self.dismiss(True)
+        elif event.button.id:
+            action, _, consent_id = event.button.id.partition("-")
+            if action in ("save", "discard"):
+                await self._answer(accept=action == "save", consent_id=consent_id)

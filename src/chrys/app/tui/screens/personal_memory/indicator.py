@@ -4,10 +4,10 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from rich.style import Style
 from rich.text import Text
 from textual.markup import escape
 from textual.message import Message
@@ -21,6 +21,7 @@ from chrys.foundation.events.personal_memory import PendingConsent, PersonalMemo
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.models.personal_memory import MemorySnapshot
 from chrys.service.personal_memory.organize import OrganizeQueue
+from chrys.service.personal_memory.store import workspace_key
 
 from . import messages as m
 
@@ -48,6 +49,7 @@ class PersonalMemoryIndicator(NonSelectableStatic):
     PersonalMemoryIndicator.-failed { background: $error 15%; color: $error; }
     PersonalMemoryIndicator.-capacity { background: $warning 15%; color: $warning; }
     PersonalMemoryIndicator.-review { background: $primary 15%; color: $primary; text-style: bold; }
+    PersonalMemoryIndicator.-combined { max-width: 30; }
     """
 
     session_id: reactive[str] = reactive("", repaint=False)
@@ -70,9 +72,13 @@ class PersonalMemoryIndicator(NonSelectableStatic):
         super().__init__("", markup=False)
         self._bus = bus
         self._workspace = workspace
+        self.review_workspace = workspace_key(workspace)
         self._locale_controller = locale_controller
         self._snapshot = MemorySnapshot()
         self._consents: tuple[PendingConsent, ...] = ()
+        self._consent_generation = -1
+        self._notified_proposals: frozenset[str] = frozenset()
+        self.candidate_count = 0
         self._view = ""
         self._compact = False
         self._failed_title = ""
@@ -92,7 +98,9 @@ class PersonalMemoryIndicator(NonSelectableStatic):
             self._locale_controller.unregister_surface(self)
 
     async def _load(self) -> None:
-        await self._bus.publish(PersonalMemoryCommand(session_id=self.session_id))
+        await self._bus.publish(
+            PersonalMemoryCommand(session_id=self.session_id, review_workspace=self.review_workspace)
+        )
 
     async def _receive(self, event: PersonalMemoryChanged) -> None:
         self.post_message(_MemoryStatus(event))
@@ -116,7 +124,18 @@ class PersonalMemoryIndicator(NonSelectableStatic):
                     localizer = self._locale_controller.localizer if self._locale_controller else None
                     self.notify(escape(render_str(localizer, notice) if localizer else format_message(notice)))
         if event.consents is not None:
-            self._consents = event.consents
+            if event.review_workspace == self.review_workspace and event.consent_generation >= self._consent_generation:
+                self._consent_generation = event.consent_generation
+                self._consents = event.consents
+                ids = frozenset(item.id for item in self._consents)
+                if ids and ids.isdisjoint(self._notified_proposals):
+                    notice = m.CONSENT_NOTICE.bind(count=len(self._consents))
+                    localizer = self._locale_controller.localizer if self._locale_controller else None
+                    self.notify(render_str(localizer, notice) if localizer else format_message(notice), markup=False)
+                self._notified_proposals = ids
+            elif not event.review_workspace and self.review_workspace:
+                # A chat-only command may have removed a proposal displayed in this workspace.
+                self.run_worker(self._load, group="personal-memory-status", exclusive=True)
         if event.attempted_title:
             self._failed_title = sanitize_legacy_scalar(event.attempted_title)
             self._failure_code = event.error_code
@@ -140,6 +159,7 @@ class PersonalMemoryIndicator(NonSelectableStatic):
 
     def watch_session_id(self) -> None:
         self._consents = ()
+        self._consent_generation = -1
         self._failed_title = ""
         self._failure_code = ""
         if self.is_mounted:
@@ -150,9 +170,16 @@ class PersonalMemoryIndicator(NonSelectableStatic):
         """The batch the footer last showed for this chat."""
         return tuple(item.id for item in self._consents if item.request.session_id == session_id)
 
-    def watch_workspace_cwd(self) -> None:
+    def watch_workspace_cwd(self, value: str) -> None:
+        workspace = workspace_key(value or self._workspace)
+        if workspace == self.review_workspace:
+            return
+        self.review_workspace = workspace
         if self.is_mounted:
+            self._consents = ()
+            self._consent_generation = -1
             self.refresh_localization()
+            self.run_worker(self._load, group="personal-memory-status", exclusive=True)
 
     def set_compact(self, compact: bool) -> None:
         if self._compact != compact:
@@ -160,16 +187,29 @@ class PersonalMemoryIndicator(NonSelectableStatic):
             self.refresh_localization()
 
     def refresh_localization(self, *, announce_recall: bool = False) -> None:
-        workspace = os.path.normcase(os.path.abspath(self.workspace_cwd or self._workspace))
+        workspace = self.review_workspace
         entries = [
             entry for entry in self._snapshot.entries if not entry.draft.workspace or entry.draft.workspace == workspace
         ]
         pending = sum(entry.state == "candidate" for entry in entries)
+        self.candidate_count = pending
         recall = next((item for item in reversed(self._snapshot.recalls) if item.session_id == self.session_id), None)
         recalled = len(recall.provided) if recall else 0
         needs_review = OrganizeQueue(replace(self._snapshot, entries=tuple(entries))).needs_review
-        weekly = self._snapshot.buddy_notifications and self._snapshot.review_notice is not None
-        if self._failed_title:
+        combined = bool(
+            recalled
+            and pending
+            and not self._consents
+            and self._snapshot.mode != "off"
+            and not (self._snapshot.buddy_notifications and self._snapshot.review_notice is not None)
+        )
+        if combined:
+            label = m.RECALL_BADGE.bind(recalled=recalled)
+            state = "quiet"
+        elif self._consents or pending:
+            label = m.PENDING_BADGE.bind(pending=len(self._consents) + pending)
+            state = "review"
+        elif self._failed_title:
             label = m.FAIL_BADGE.bind()
             state = "failed"
         elif self._failure_code == "memory_unavailable":
@@ -178,15 +218,9 @@ class PersonalMemoryIndicator(NonSelectableStatic):
         elif self._snapshot.mode == "off":
             label = m.OFF_BADGE.bind()
             state = "quiet"
-        elif self._consents:
-            label = m.CONSENT_BADGE.bind(pending=len(self._consents))
-            state = "review"
         elif needs_review:
             label = m.CAPACITY_BADGE.bind()
             state = "capacity"
-        elif pending and weekly:
-            label = m.PENDING_BADGE.bind(pending=pending)
-            state = "review"
         elif recalled:
             label = m.RECALL_BADGE.bind(recalled=recalled)
             state = "quiet"
@@ -194,18 +228,21 @@ class PersonalMemoryIndicator(NonSelectableStatic):
             label = (m.INDICATOR_COMPACT if self._compact else m.INDICATOR).bind()
             state = "quiet"
         self._view = (
-            "consent"
+            "recalled"
+            if combined
+            else "consent"
             if self._consents
             else "organize"
             if state == "capacity"
             else "candidate"
-            if weekly and pending
+            if pending
             else "recalled"
             if recalled
             else "active"
         )
         for name in ("failed", "capacity", "review"):
             self.set_class(state == name, f"-{name}")
+        self.set_class(combined, "-combined")
         summary = m.COUNTS.bind(
             active=sum(entry.state == "active" for entry in entries),
             candidates=pending,
@@ -232,11 +269,19 @@ class PersonalMemoryIndicator(NonSelectableStatic):
             tooltip += "\n" + (
                 render_str(localizer, RECALL_TIP.bind()) if localizer else format_message(RECALL_TIP.bind())
             )
-        update_static_in_place(self, Text(text))
+        content = Text(text)
+        if combined:
+            review = render_str(localizer, m.CANDIDATE.bind()) if localizer else format_message(m.CANDIDATE.bind())
+            content.append(" · ")
+            content.append(
+                f"{review} {pending}", style=Style(bold=True, underline=True, meta={"memory_candidates": True})
+            )
+        update_static_in_place(self, content)
         self.tooltip = Text(tooltip)
         self.post_message(self.StateChanged(self._snapshot, self.session_id, workspace, announce=announce_recall))
 
     def on_click(self, event: Click) -> None:
         if event.button == 1:
             event.stop()
-            self.post_message(self.OpenRequested(self._view))
+            view = "candidate" if event.style.meta.get("memory_candidates") else self._view
+            self.post_message(self.OpenRequested(view))

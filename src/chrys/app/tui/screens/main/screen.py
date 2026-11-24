@@ -2575,7 +2575,21 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         """Open the review modal for proposals waiting on the user."""
         from chrys.app.tui.screens.personal_memory.consent_review import ConsentReviewScreen
 
-        self.app.push_screen(ConsentReviewScreen(bus=self._services.bus, session_id=self.chat_session_id))
+        indicator = self.query_one(PersonalMemoryIndicator)
+
+        def open_candidates(selected: bool | None) -> None:
+            if selected:
+                self.action_personal_memory("candidate")
+
+        self.app.push_screen(
+            ConsentReviewScreen(
+                bus=self._services.bus,
+                session_id=self.chat_session_id,
+                workspace=indicator.review_workspace,
+                candidate_count=indicator.candidate_count,
+            ),
+            open_candidates,
+        )
 
     def action_memory_consent(self, consent_id: str, *, accept: bool) -> None:
         """Answer one proposal or the batch displayed in the current chat."""

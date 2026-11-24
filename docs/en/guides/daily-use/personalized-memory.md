@@ -22,9 +22,11 @@ After discussing a method, you can also say “Use this approach in future tasks
 
 ## Reviewing proposals before they are saved
 
-When the agent attempts a direct save and your permission is unclear, the proposal waits in this chat. Click the footer badge or type `/memory pending` to inspect its title, text and quotation. Press `y` to save the proposals shown, `n` to drop them, or `Esc` to decide later. A proposal arriving while the review is open waits for the next review. Confirming a correction checks its original entry and revision. After a failed write you can retry or discard the proposal.
+When the agent proposes a save that needs your permission, iCode keeps it on this device. Return to the same working directory to see the number awaiting review in the chat footer, including proposals from earlier chats and visible candidate memories. The count is visible even with Buddy alerts off. You can review a proposal next week or later. It stays pending until you accept it, discard it, or forget a memory it references. Acceptance makes its content available for recall.
 
-A proposal needs a quotation of up to 200 characters from your latest message, outside pasted or quoted examples. Each chat can hold up to 20 pending proposals. Answer existing proposals to make room. They expire after 24 hours or when iCode exits.
+Click the badge or type `/memory pending` to inspect the text, scope, and original quotation. When several proposals are waiting, you can save or discard each one. Press `y` to save the proposals shown, `n` to drop them, or `Esc` to decide later. Proposals that arrive while the review is open wait for the next review. You can open other candidate suggestions from the same dialog. Confirming a correction checks the original revision. After a failed write you can retry or discard the proposal.
+
+When the footer shows both memories sent this turn and candidates awaiting review, click either label to open its list. A save proposal needs a quotation of up to 200 characters from your latest message, outside pasted or quoted examples. Each originating chat can hold up to 20 pending proposals. Answer existing proposals to make room.
 
 ## Types, topics and scope
 
@@ -69,7 +71,7 @@ Entry details show their own history. **Activity** shows creation, revision, pro
 
 ## Get started
 
-Existing version 1–3 libraries remain readable. Updating the library upgrades it to version 4 for separate recall records and review evidence. Local branches share the library; use a compatible iCode build after upgrading. Existing intentions do not automatically become commitments.
+This build reads library versions 1–5. While proposals await your approval, the local catalog uses version 5 to keep them across restarts. After the last proposal is resolved, the catalog is written in version 4. Use a build that supports version 5 when sharing a library with pending proposals across local branches. Existing intentions keep their follow-up settings.
 
 Enter `/memory` and choose a saving policy:
 
@@ -154,7 +156,7 @@ Automatic recall drops matches substantially weaker than the best result instead
 With a Buddy already hatched, open the sidebar's **Buddy** tab. Beneath its level, a note shows the title and a short excerpt of a reference for this task. Press `Ctrl+G` if the sidebar is hidden. Use `/buddy hatch` to create a Buddy, or keep using `/memory` for the complete memory library.
 
 - Use **‹ / ›** to browse references. The page counter opens their full list. Status refreshes preserve your place; recall for a new task starts at the first entry.
-- Click the body to open that entry, or hover to read its full content. With no current references, a due follow-up takes priority. A weekly review summary can appear when related memories accumulate, recurring corrections span sessions, or items need review. Pending suggestions no longer keep a permanent badge or preview visible.
+- Click the Buddy card to open that entry, or hover to read its full content. With no current references, a due follow-up takes priority. A weekly review summary can appear when related memories accumulate, recurring corrections span sessions, or items need review. The chat footer shows how many items await review.
 - **Saved** counts active entries available in the current project. **Review** opens the weekly summary's relevant queue: when the summary covers memories that need organizing in the current scope it opens **To organize**, otherwise it keeps opening candidates or the usual view. Opening it dismisses that summary. Narrow sidebars use symbols and counts, with full names on hover. Candidates are always available from `/memory`.
 - **○ / ● Alerts** controls recall notices and weekly summaries, and defaults to off. Summaries occur during normal use, at most once in seven days, with no background model or notification process. Three entries under one topic or corrections in three sessions can prompt a review; this does not prove a stable habit. Repeated refreshes and browsing do not create another summary. Buddy mute suppresses announcements.
 - Mouse clicks leave no selected row and do not pet the Buddy. Keyboard users can move focus with `Tab` and turn a page or open an entry with `Enter`.
@@ -181,8 +183,6 @@ Use a short topic phrase. Chat renames accept up to 40 characters and reject tra
 When the agent inspects entries before writing, it gets an index by default: id, title, revision, state, topics and when to use. The text and older revisions come only when it asks for the full view. Consecutive writes after one inspection no longer need a second lookup, and replacing an entry requires having inspected that entry's current revision.
 
 The session trajectory records save outcomes, lookups, confirmation requests and decisions with identifiers, codes and counts. You can inspect the text and source in the library. The history distinguishes your confirmation from a direct save.
-
-If you switch chats, pending proposals stay with the originating chat until they expire.
 
 ## Review and maintenance
 

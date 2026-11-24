@@ -14,19 +14,12 @@ from chrys.foundation.events.personal_memory import PersonalMemoryChanged, Perso
 from chrys.foundation.models.personal_memory import MemoryDraft, MemoryRelation, MemorySource
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY
 from chrys.kernel import Message
-from chrys.service.personal_memory.consent import shared_queue
+from chrys.service.personal_memory.consent import ConsentQueue
 from chrys.service.personal_memory.controller import PersonalMemoryController
 from chrys.service.personal_memory.runtime import PersonalMemoryRuntime
-from chrys.service.personal_memory.store import PersonalMemoryStore
+from chrys.service.personal_memory.store import MemoryStoreError, PersonalMemoryStore
 
 _DRAFT = MemoryDraft("提交前先跑测试", "提交前先跑测试", "")
-
-
-@pytest.fixture(autouse=True)
-def _empty_queue():
-    shared_queue().clear()
-    yield
-    shared_queue().clear()
 
 
 async def _setup(tmp_path) -> tuple[PersonalMemoryController, PersonalMemoryStore, list[PersonalMemoryChanged]]:
@@ -41,8 +34,10 @@ async def _setup(tmp_path) -> tuple[PersonalMemoryController, PersonalMemoryStor
     return PersonalMemoryController(bus, store), store, replies
 
 
-def _queue_one() -> str:
-    item = shared_queue().offer(draft=_DRAFT, source=MemorySource(), request=MemorySource(session_id="one", quote="s"))
+def _queue_one(store: PersonalMemoryStore) -> str:
+    item = ConsentQueue(store).offer(
+        draft=_DRAFT, source=MemorySource(), request=MemorySource(session_id="one", quote="s")
+    )
     return item.id
 
 
@@ -51,46 +46,46 @@ async def _send(controller: PersonalMemoryController, **kwargs) -> None:
 
 
 async def test_listing_shows_waiting_proposals(tmp_path) -> None:
-    controller, _store, replies = await _setup(tmp_path)
-    consent_id = _queue_one()
+    controller, store, replies = await _setup(tmp_path)
+    consent_id = _queue_one(store)
     await _send(controller, action="consent_list")
     assert [(item.id, item.draft.title) for item in replies[-1].consents] == [(consent_id, "提交前先跑测试")]
 
 
 async def test_confirming_writes_the_entry_and_empties_the_queue(tmp_path) -> None:
     controller, store, replies = await _setup(tmp_path)
-    consent_id = _queue_one()
+    consent_id = _queue_one(store)
     await _send(controller, action="consent_confirm", consent_id=consent_id)
-    assert shared_queue().pending("one") == ()
+    assert ConsentQueue(store).pending("one") == ()
     assert [entry.draft.title for entry in store.load().entries] == ["提交前先跑测试"]
     assert replies[-1].saved_memory_id
 
 
 async def test_declining_writes_nothing(tmp_path) -> None:
     controller, store, _replies = await _setup(tmp_path)
-    consent_id = _queue_one()
+    consent_id = _queue_one(store)
     await _send(controller, action="consent_decline", consent_id=consent_id)
     assert store.load().entries == ()
-    assert shared_queue().pending("one") == ()
+    assert ConsentQueue(store).pending("one") == ()
 
 
 async def test_answering_twice_reports_the_missing_proposal(tmp_path) -> None:
-    controller, _store, replies = await _setup(tmp_path)
-    consent_id = _queue_one()
+    controller, store, replies = await _setup(tmp_path)
+    consent_id = _queue_one(store)
     await _send(controller, action="consent_confirm", consent_id=consent_id)
     await _send(controller, action="consent_confirm", consent_id=consent_id)
     assert replies[-1].error_code == "memory_consent_missing"
 
 
 async def test_confirming_records_a_consent_trace(tmp_path) -> None:
-    controller, _store, _replies = await _setup(tmp_path)
+    controller, store, _replies = await _setup(tmp_path)
     traces = []
 
     async def collect(event) -> None:
         traces.append(event)
 
     await controller._bus.subscribe(PersonalMemoryTrace, collect)
-    consent_id = _queue_one()
+    consent_id = _queue_one(store)
     await _send(controller, action="consent_confirm", consent_id=consent_id)
     assert [(trace.kind, trace.outcome) for trace in traces] == [
         ("save_committed", "consent"),
@@ -99,14 +94,14 @@ async def test_confirming_records_a_consent_trace(tmp_path) -> None:
 
 
 async def test_declining_records_that_it_was_declined(tmp_path) -> None:
-    controller, _store, _replies = await _setup(tmp_path)
+    controller, store, _replies = await _setup(tmp_path)
     traces = []
 
     async def collect(event) -> None:
         traces.append(event)
 
     await controller._bus.subscribe(PersonalMemoryTrace, collect)
-    consent_id = _queue_one()
+    consent_id = _queue_one(store)
     await _send(controller, action="consent_decline", consent_id=consent_id)
     assert [(trace.kind, trace.outcome) for trace in traces] == [("consent_resolved", "declined")]
 
@@ -166,7 +161,7 @@ async def test_tool_proposal_is_visible_to_its_chat_and_preserves_correction_on_
 
 async def test_failed_save_leaves_the_proposal_available_for_retry(tmp_path, monkeypatch) -> None:
     controller, store, replies = await _setup(tmp_path)
-    consent_id = _queue_one()
+    consent_id = _queue_one(store)
 
     def unavailable(*_args, **_kwargs):
         raise OSError("disk unavailable")
@@ -181,9 +176,9 @@ async def test_failed_save_leaves_the_proposal_available_for_retry(tmp_path, mon
 
 
 async def test_reentrant_commands_trace_only_their_own_chat_and_decision(tmp_path) -> None:
-    controller, _store, _replies = await _setup(tmp_path)
-    first = _queue_one()
-    second = shared_queue().offer(
+    controller, store, _replies = await _setup(tmp_path)
+    first = _queue_one(store)
+    second = ConsentQueue(store).offer(
         draft=_DRAFT, source=MemorySource(), request=MemorySource(session_id="two", quote="s")
     )
     confirm = PersonalMemoryCommand(action="consent_confirm", session_id="one", consent_id=first)
@@ -211,7 +206,7 @@ async def test_reentrant_commands_trace_only_their_own_chat_and_decision(tmp_pat
 async def test_changed_target_keeps_newer_revision_and_does_not_become_a_new_entry(tmp_path) -> None:
     controller, store, replies = await _setup(tmp_path)
     entry = store.save(_DRAFT, MemorySource())
-    proposal = shared_queue().offer(
+    proposal = ConsentQueue(store).offer(
         draft=replace(_DRAFT, title="Updated", content="Confirm staging before publishing"),
         source=MemorySource(),
         request=MemorySource(session_id="one", quote="staging"),
@@ -225,7 +220,7 @@ async def test_changed_target_keeps_newer_revision_and_does_not_become_a_new_ent
     await _send(controller, action="consent_confirm", consent_id=proposal.id)
     assert replies[-1].error
     assert store.load().entries == (newer,)
-    assert shared_queue().pending("one") == (proposal,)
+    assert ConsentQueue(store).pending("one") == (proposal,)
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -240,7 +235,7 @@ async def test_forget_withdraws_pending_corrections_and_their_sources_across_cha
     )
     derived = store.save(method, MemorySource())
     request = MemorySource(session_id="two", quote="review")
-    queue = shared_queue()
+    queue = ConsentQueue(store)
 
     def correct(memory_id: str):
         return queue.offer(draft=_DRAFT, source=MemorySource(), request=request, memory_id=memory_id, revision=1)
@@ -256,7 +251,7 @@ async def test_forget_withdraws_pending_corrections_and_their_sources_across_cha
     assert not replies[-1].error
     assert not store.load().entries
     assert queue.pending("two") == (unrelated,)
-    # An inspection that raced the forget can still enqueue the stale draft afterwards.
-    correct(derived.id)
+    with pytest.raises(MemoryStoreError, match="forgotten"):
+        correct(derived.id)
     await controller.handle(PersonalMemoryCommand(action="consent_list", session_id="two"))
     assert replies[-1].consents == (unrelated,)

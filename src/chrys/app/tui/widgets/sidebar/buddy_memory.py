@@ -198,6 +198,9 @@ class BuddyMemoryCard(Widget):
             self.refresh_localization()
 
     def update_memory(self, snapshot: MemorySnapshot, session_id: str, workspace: str, *, announce: bool) -> str:
+        if snapshot.generation < self._snapshot.generation:
+            snapshot = self._snapshot
+            announce = False
         self._snapshot = snapshot
         self._workspace = os.path.normcase(os.path.abspath(workspace)) if workspace else ""
         entries = {e.id: e for e in snapshot.entries if not e.draft.workspace or e.draft.workspace == self._workspace}

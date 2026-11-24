@@ -226,8 +226,10 @@ async def test_buddy_drops_obsolete_recall_and_keeps_project_and_candidate_bound
         assert rich_plain(card.query_one("#buddy-memory-library", Button).tooltip) == "▤ Saved 1"
         assert not card.query_one("#buddy-memory-review").visible
 
+        before_edit = store.load()
         store.save(MemoryDraft("PPT", "Use a single diagram", "PPT"), MemorySource(), memory_id=current.id, revision=1)
         card.update_memory(store.load(), "one", "", announce=False)
+        card.update_memory(before_edit, "one", "", announce=False)  # A refresh requested before the edit arrives late.
         await pilot.pause()
         assert item.disabled and card.region.height == 1  # The old receipt did not provide the new version.
 

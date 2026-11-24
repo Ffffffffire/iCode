@@ -12,6 +12,7 @@ from __future__ import annotations
 import errno
 import json
 import logging
+import math
 import os
 import re
 from collections.abc import Callable
@@ -23,6 +24,7 @@ from threading import RLock
 from typing import Any, Literal
 from uuid import uuid4
 
+from chrys.foundation.events.personal_memory import PendingConsent
 from chrys.foundation.models.personal_memory import (
     MemoryActivity,
     MemoryDraft,
@@ -49,7 +51,9 @@ from .titles import title_problem
 _log = logging.getLogger(__name__)
 
 MAX_BYTES = 64 * 1024 * 1024
-STORE_VERSION = 4
+STORE_VERSION = 4  # The format of a plain MemorySnapshot without a private proposal inbox.
+_VERSION_WITH_PROPOSALS = 5
+MAX_PENDING_PER_CHAT = 20
 MAX_REVISIONS = 1
 MAX_RECALLS = 40
 MAX_RECALLED = 5
@@ -226,6 +230,28 @@ def _activity(raw: dict[str, Any]) -> MemoryActivity:
     return event
 
 
+def _proposal(raw: dict[str, Any]) -> PendingConsent:
+    values = dict(raw)
+    values["draft"] = _draft(raw["draft"])
+    values["source"] = _source(raw["source"])
+    values["request"] = _source(raw["request"])
+    item = PendingConsent(**values)
+    if (
+        not isinstance(item.id, str)
+        or re.fullmatch(r"[0-9a-f]{16}", item.id) is None
+        or not item.request.session_id
+        or item.request.role != "user"
+        or not all(isinstance(value, str) for value in (item.turn_id, item.request_workspace, item.memory_id))
+        or type(item.revision) is not int
+        or item.revision < 0
+        or bool(item.memory_id) != bool(item.revision)
+        or type(item.created_at) not in (int, float)
+        or not math.isfinite(item.created_at)
+    ):
+        raise MemoryStoreError("Invalid memory proposal.")
+    return item
+
+
 def _same_fact(left: MemoryDraft, right: MemoryDraft) -> bool:
     # Titles and curation metadata do not create a new fact. Preserve case and internal whitespace:
     # paths, code and commands may change meaning when normalized more aggressively.
@@ -360,6 +386,8 @@ class PersonalMemoryStore:
         self._read_lock = RLock()
         self._signature: tuple[int, int, int, int, int] | None = None
         self._snapshot: MemorySnapshot | None = None
+        # Read under the same catalog identity as _snapshot. Drafts stay out of recall and frontend snapshots.
+        self._proposals: tuple[PendingConsent, ...] = ()
         self._receipt_signature: tuple[int, int, int, int, int] | None = None
         self._receipts: tuple[int, MemorySnapshot] | None = None
 
@@ -525,12 +553,14 @@ class PersonalMemoryStore:
                     return self._snapshot
                 self._snapshot = None
                 self._signature = None
+                self._proposals = ()
                 raw = stream.read(MAX_BYTES + 1)
                 if signature != self._file_signature(os.fstat(stream.fileno())):
                     raise MemoryStoreError("The personal memory file changed while being read. Retry the operation.")
         except OSError as error:
             self._snapshot = None
             self._signature = None
+            self._proposals = ()
             if error.errno in (errno.ENOENT, errno.ENOTDIR):
                 return MemorySnapshot()
             raise MemoryStoreError("The personal memory file could not be read safely.") from error
@@ -540,11 +570,18 @@ class PersonalMemoryStore:
             data = json.loads(raw)
             if (
                 type(data["version"]) is not int
-                or data["version"] not in (1, 2, 3, STORE_VERSION)
+                or data["version"] not in (1, 2, 3, STORE_VERSION, _VERSION_WITH_PROPOSALS)
                 or data["mode"] not in ("auto", "manual", "off")
             ):
                 raise MemoryStoreError("Unknown personal memory format.")
             entries = tuple(_entry(item) for item in data["entries"])
+            proposals = (
+                tuple(_proposal(item) for item in data["proposals"])
+                if data["version"] == _VERSION_WITH_PROPOSALS
+                else ()
+            )
+            if len({item.id for item in proposals}) != len(proposals):
+                raise MemoryStoreError("Duplicate memory proposals.")
             recalls = tuple(_recall(item) for item in data.get("recalls", []))
             if len(recalls) > MAX_RECALLS or type(data["capture"]) is not bool:
                 raise MemoryStoreError("Invalid personal memory store limits.")
@@ -573,10 +610,30 @@ class PersonalMemoryStore:
                 data["mode"], data["capture"], entries, recalls, generation, auto_save, notifications, recent, sequence
             )
             self._snapshot = lifecycle.restore(self._snapshot, data)
+            self._proposals = proposals
             self._signature = signature
             return self._snapshot
         except (ValueError, TypeError, KeyError, RecursionError) as error:
             raise MemoryStoreError("The personal memory file is invalid; it has not been overwritten.") from error
+
+    def pending_proposals(self, session_id: str, workspace: str) -> tuple[int, tuple[PendingConsent, ...]]:
+        with self._read_lock:
+            catalog = self._load()
+            return catalog.generation, tuple(
+                item
+                for item in self._proposals
+                if (
+                    item.request_workspace == workspace
+                    if workspace and item.request_workspace
+                    else item.request.session_id == session_id
+                )
+            )
+
+    def add_proposal(self, item: PendingConsent) -> None:
+        self._update(lambda state: state, add_proposal=_proposal(asdict(item)))
+
+    def decline_proposal(self, item: PendingConsent) -> None:
+        self._update(lambda state: state, answer_proposal=item)
 
     def _update(
         self,
@@ -586,6 +643,8 @@ class PersonalMemoryStore:
         session_id: str = "",
         turn_id: str = "",
         require_journal: bool = False,
+        add_proposal: PendingConsent | None = None,
+        answer_proposal: PendingConsent | None = None,
     ) -> MemorySnapshot:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(self.path.with_suffix(".lock"), timeout=2), FileLock(self.receipts_lock_path, timeout=2):
@@ -595,8 +654,27 @@ class PersonalMemoryStore:
             except ValueError as error:
                 raise MemoryStoreError(str(error)) from error
             before = self._compact_history(before)
+            proposals = self._proposals
+            if answer_proposal is not None:
+                if answer_proposal not in proposals:
+                    raise MemoryStoreError(
+                        "No matching memory proposal is waiting here.", code="memory_consent_missing"
+                    )
+                proposals = tuple(p for p in proposals if p.id != answer_proposal.id)
+            if add_proposal is not None:
+                if (
+                    sum(p.request.session_id == add_proposal.request.session_id for p in proposals)
+                    >= MAX_PENDING_PER_CHAT
+                ):
+                    raise MemoryStoreError(
+                        "Review the waiting proposals in /memory pending before adding another.",
+                        code="memory_consent_full",
+                    )
+                if add_proposal.reference_ids.difference(entry.id for entry in before.entries):
+                    raise MemoryStoreError("A memory used by this proposal has been forgotten.")
+                proposals = (*proposals, add_proposal)
             after = edit(before)
-            if after == before:
+            if after == before and proposals == self._proposals:
                 return after
             after = replace(
                 activity.record_changes(before, after, actor=actor, session_id=session_id, turn_id=turn_id),
@@ -604,6 +682,9 @@ class PersonalMemoryStore:
             )
             surviving = {e.id for e in after.entries}
             original = {e.id: e for e in before.entries}
+            removed = original.keys() - surviving
+            if removed:
+                proposals = tuple(p for p in proposals if removed.isdisjoint(p.reference_ids))
             for entry in after.entries:
                 old = original.get(entry.id)
                 if (
@@ -639,10 +720,15 @@ class PersonalMemoryStore:
                     if ids or after.review_notice.archived_candidates
                     else None,
                 )
-            return self._commit_catalog(before, after, require_journal=require_journal)
+            return self._commit_catalog(before, after, proposals=proposals, require_journal=require_journal)
 
     def _commit_catalog(
-        self, before: MemorySnapshot, after: MemorySnapshot, *, require_journal: bool = False
+        self,
+        before: MemorySnapshot,
+        after: MemorySnapshot,
+        *,
+        proposals: tuple[PendingConsent, ...] | None = None,
+        require_journal: bool = False,
     ) -> MemorySnapshot:
         pending_count = sum(event.sequence > before.activity_sequence for event in after.activity)
         if after.activity_sequence - before.activity_sequence != pending_count:
@@ -653,7 +739,12 @@ class PersonalMemoryStore:
             activity.validate_pending(after, before.activity_sequence)
         except ValueError as error:
             raise MemoryStoreError(str(error)) from error
-        payload = json.dumps({"version": STORE_VERSION, **asdict(after)}, ensure_ascii=True, indent=2) + "\n"
+        waiting = self._proposals if proposals is None else proposals
+        # Older versions must refuse a catalog with pending consent rather than erase it on their next write.
+        document = {"version": STORE_VERSION, **asdict(after)}
+        if waiting:
+            document.update(version=_VERSION_WITH_PROPOSALS, proposals=[asdict(item) for item in waiting])
+        payload = json.dumps(document, ensure_ascii=True, indent=2) + "\n"
         if len(payload.encode("utf-8")) > MAX_BYTES:
             raise MemoryStoreError("Memory catalog exceeds the integrity limit; archive it before continuing.")
         atomic_write_owner_only_text(self.path, payload)
@@ -1078,6 +1169,7 @@ class PersonalMemoryStore:
         replaces_revision: int = 0,
         request_workspace: str | None = None,
         authorization: Literal["manual", "request", "capture", "summary", "consent"] = "manual",
+        confirmed_proposal: PendingConsent | None = None,
         reviewed: tuple[tuple[str, int], ...] | None = None,
         turn_id: str = "",
         reopen: bool = False,
@@ -1284,7 +1376,11 @@ class PersonalMemoryStore:
             return replace(state, entries=(*(item for item in state.entries if item.id != saved.id), saved))
 
         self._update(
-            edit, actor="user" if authorization == "manual" else "agent", session_id=source.session_id, turn_id=turn_id
+            edit,
+            actor="user" if authorization == "manual" else "agent",
+            session_id=source.session_id,
+            turn_id=turn_id,
+            answer_proposal=confirmed_proposal,
         )
         if saved is None:
             raise MemoryStoreError("The memory was not saved.")

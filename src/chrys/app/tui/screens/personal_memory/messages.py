@@ -80,7 +80,14 @@ RECALL_DETAILS = msg("tui.personal_memory.recall_details", fallback="Why it was 
 INDICATOR = msg("tui.personal_memory.indicator", fallback="Memory")
 INDICATOR_COMPACT = msg("tui.personal_memory.indicator_compact", fallback="Mem")
 PENDING_BADGE = msg("tui.personal_memory.pending_badge", fallback="Mem · Review {pending}")
-CONSENT_BADGE = msg("tui.personal_memory.consent_badge", fallback="Mem · Save? {pending}")
+CONSENT_CANDIDATES = msg("tui.personal_memory.consent_candidates", fallback="Other suggestions ({pending})")
+CONSENT_NOTICE = msg(
+    "tui.personal_memory.consent_notice",
+    fallback="{count} memory proposal awaits review. Open /memory pending.",
+    plural_fallback="{count} memory proposals await review. Open /memory pending.",
+)
+CONSENT_ORIGIN = msg("tui.personal_memory.consent_origin", fallback="From chat {session}")
+CONSENT_DISCARD = msg("tui.personal_memory.consent_discard", fallback="Discard")
 CONSENT_CONFIRM_BINDING = msg("tui.personal_memory.consent_confirm_binding", fallback="Save all")
 CONSENT_DROP_BINDING = msg("tui.personal_memory.consent_drop_binding", fallback="Drop all")
 CONSENT_EMPTY = msg("tui.personal_memory.consent_empty", fallback="Nothing is waiting for you.")
@@ -98,7 +105,7 @@ CONSENT_SAVE_ALL = msg("tui.personal_memory.consent_save_all", fallback="Save al
 CONSENT_DROP_ALL = msg("tui.personal_memory.consent_drop_all", fallback="Drop all (n)")
 CONSENT_WARNING = msg(
     "tui.personal_memory.consent_warning",
-    fallback="Waiting for your confirmation: {titles} — /memory confirm saves, /memory decline drops.",
+    fallback="Pending review: {titles}. Open /memory pending.",
 )
 RECALL_BADGE = msg("tui.personal_memory.recall_badge", fallback="Mem · {recalled} sent")
 OFF_BADGE = msg("tui.personal_memory.off_badge", fallback="Mem · Off")

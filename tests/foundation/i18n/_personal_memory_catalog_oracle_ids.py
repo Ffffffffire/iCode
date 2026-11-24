@@ -6,7 +6,10 @@ from __future__ import annotations
 
 PERSONAL_MEMORY_MESSAGE_IDS: frozenset[str | tuple[str, str]] = frozenset(
     {
-        "tui.personal_memory.consent_badge",
+        "tui.personal_memory.consent_candidates",
+        ("tui.personal_memory.consent_notice", "tui.personal_memory.consent_notice#plural"),
+        "tui.personal_memory.consent_origin",
+        "tui.personal_memory.consent_discard",
         "tui.personal_memory.consent_confirm_binding",
         "tui.personal_memory.consent_drop_all",
         "tui.personal_memory.consent_drop_binding",

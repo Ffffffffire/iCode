@@ -14,7 +14,7 @@ from chrys.foundation.events.personal_memory import (
 )
 from chrys.foundation.models.personal_memory import MemorySnapshot, MemorySource
 
-from .consent import shared_queue
+from .consent import ConsentQueue
 from .store import MemoryStoreError, PersonalMemoryStore
 
 
@@ -22,6 +22,7 @@ class PersonalMemoryController:
     def __init__(self, bus: EventBus, store: PersonalMemoryStore | None = None) -> None:
         self._bus = bus
         self._store = store if store is not None else PersonalMemoryStore()
+        self._inbox = ConsentQueue(self._store)
 
     async def handle(self, event: PersonalMemoryCommand) -> None:
         traces: list[PersonalMemoryTrace] = []
@@ -38,26 +39,37 @@ class PersonalMemoryController:
                 error_code="memory_unavailable",
                 session_id=event.session_id,
             )
-        if event.session_id and event.action != "consent_list":
-            reply.consents = shared_queue().pending(event.session_id)
         await self._bus.publish(reply)
         for trace in traces:
             await self._bus.publish(trace)
 
     def _reply(self, event: PersonalMemoryCommand, traces: list[PersonalMemoryTrace]) -> PersonalMemoryChanged:
+        reply = PersonalMemoryChanged(request_id=event.event_id, session_id=event.session_id)
+        if event.action != "consent_list":
+            try:
+                reply = self._apply_command(event, traces)
+            except MemoryStoreError as error:
+                if error.code != "memory_consent_missing":
+                    raise
+                # Another reviewer may already have answered. Return the current count with the error.
+                reply.error, reply.error_code = str(error), error.code
+        if event.review_workspace or event.action in {
+            "consent_list",
+            "consent_confirm",
+            "consent_decline",
+            "forget",
+            "batch_forget",
+        }:
+            reply.review_workspace = event.review_workspace
+            reply.consent_generation, reply.consents = self._inbox.review(
+                event.session_id or "", event.review_workspace
+            )
+        return reply
+
+    def _apply_command(self, event: PersonalMemoryCommand, traces: list[PersonalMemoryTrace]) -> PersonalMemoryChanged:
         history = None
         revisions = None
         saved_memory_id = ""
-        if event.action == "consent_list":
-            queue = shared_queue()
-            proposals = queue.pending(event.session_id or "")
-            referenced = {mid for item in proposals for mid in item.reference_ids}
-            if referenced:
-                # Another window may have forgotten the target between inspection and enqueue.
-                removed = referenced.difference(entry.id for entry in self._store.load().entries)
-                queue.discard_referencing(removed)
-                proposals = tuple(item for item in proposals if removed.isdisjoint(item.reference_ids))
-            return PersonalMemoryChanged(request_id=event.event_id, session_id=event.session_id, consents=proposals)
         previous = self._store.load() if event.action == "save" else None
         if event.action == "history":
             snapshot, history = self._store.history_page(before=event.before_sequence)
@@ -67,36 +79,30 @@ class PersonalMemoryController:
             )
             snapshot = self._store.load()
         elif event.action in {"consent_confirm", "consent_decline"}:
-            with shared_queue().answer(event.session_id or "", event.consent_id) as item:
-                if event.action == "consent_confirm":
-                    saved_memory_id = self._store.save(
-                        item.draft,
-                        item.source,
-                        memory_id=item.memory_id,
-                        revision=item.revision,
-                        request_workspace=item.request_workspace,
-                        turn_id=item.turn_id,
-                        authorization="consent",
-                    ).id
-                    traces.append(
-                        PersonalMemoryTrace(
-                            kind="save_committed",
-                            outcome="consent",
-                            entries=1,
-                            session_id=item.request.session_id,
-                            turn_id=item.turn_id,
-                            opening_item_id=item.request.item_id,
-                        )
-                    )
+            accept = event.action == "consent_confirm"
+            item, saved_memory_id = self._inbox.answer(
+                event.session_id or "", event.consent_id, accept=accept, workspace=event.review_workspace
+            )
+            if accept:
                 traces.append(
                     PersonalMemoryTrace(
-                        kind="consent_resolved",
-                        outcome="confirmed" if event.action == "consent_confirm" else "declined",
-                        session_id=item.request.session_id,
+                        kind="save_committed",
+                        outcome="consent",
+                        entries=1,
+                        session_id=event.session_id,
                         turn_id=item.turn_id,
                         opening_item_id=item.request.item_id,
                     )
                 )
+            traces.append(
+                PersonalMemoryTrace(
+                    kind="consent_resolved",
+                    outcome="confirmed" if accept else "declined",
+                    session_id=event.session_id,
+                    turn_id=item.turn_id,
+                    opening_item_id=item.request.item_id,
+                )
+            )
             snapshot = self._store.load()
         else:
             snapshot, saved_memory_id = self._apply(event)
@@ -131,9 +137,7 @@ class PersonalMemoryController:
             ), ""
         elif event.action in {"forget", "batch_forget"}:
             references = ((event.memory_id, event.revision),) if event.action == "forget" else event.references
-            snapshot = self._store.forget_many(references)
-            shared_queue().discard_referencing({mid for change in snapshot.activity for mid in change.removed_ids})
-            return snapshot, ""
+            return self._store.forget_many(references), ""
         elif event.action == "batch_state":
             return self._store.set_states(event.references, event.state, session_id=event.session_id or ""), ""
         elif event.action == "settings":

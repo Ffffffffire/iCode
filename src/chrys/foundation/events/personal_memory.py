@@ -97,6 +97,7 @@ class PersonalMemoryCommand(Event):
     before_sequence: int = 0
     before_revision: int = 0
     consent_id: str = ""
+    review_workspace: str = ""
 
 
 @dataclass(kw_only=True)
@@ -112,3 +113,5 @@ class PersonalMemoryChanged(Event):
     history: tuple[MemoryActivity, ...] | None = None
     revisions: tuple[MemoryRevision, ...] | None = None
     consents: tuple[PendingConsent, ...] | None = None
+    review_workspace: str = ""
+    consent_generation: int = 0

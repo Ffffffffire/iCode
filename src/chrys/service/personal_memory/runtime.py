@@ -58,7 +58,7 @@ from chrys.service.tools.kinds import KIND_CONTEXT, tool
 from chrys.service.tools.names import PERSONAL_MEMORY_TOOL_NAMES
 from chrys.service.tools.result_metadata import tool_error
 
-from .consent import shared_queue
+from .consent import ConsentQueue
 from .request import FUNCTION_RESULTS, MEMORY_RESULT_VIEW, request_evidence, tool_view, withdraw_tool_results
 from .retrieval import MAX_ALTERNATIVE_CHARS, MAX_RECALL_ALTERNATIVES, continues_previous_task, decision_key
 from .store import (
@@ -1020,8 +1020,9 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 aliases=prior.aliases if aliases is None else tuple(aliases),
             )
             if queue_for_consent:
-                queue = shared_queue()
-                pending = queue.offer(
+                queue = ConsentQueue(self._store)
+                pending = await asyncio.to_thread(
+                    queue.offer,
                     draft=draft,
                     source=source,
                     request=replace(current[1], quote=queue_for_consent),
@@ -1030,15 +1031,22 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                     memory_id=replaces_id,
                     revision=replaces_revision,
                 )
-                consents = queue.pending(self._session_id)
-                await self._bus.publish(PersonalMemoryChanged(session_id=self._session_id, consents=consents))
+                generation, consents = await asyncio.to_thread(queue.review, self._session_id, self._workspace)
+                await self._bus.publish(
+                    PersonalMemoryChanged(
+                        session_id=self._session_id,
+                        consents=consents,
+                        review_workspace=self._workspace,
+                        consent_generation=generation,
+                    )
+                )
                 await self._trace("consent_asked", entries=1)
                 return json.dumps(
                     {
                         "queued": pending.id,
                         "title": pending.draft.title,
                         "state": "awaiting-confirmation",
-                        "pending": len(consents),
+                        "pending": sum(item.request.session_id == self._session_id for item in consents),
                         "next": "The user can review this proposal with /memory pending.",
                     },
                     ensure_ascii=False,

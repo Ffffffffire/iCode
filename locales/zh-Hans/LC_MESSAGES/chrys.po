@@ -10680,17 +10680,23 @@ msgstr "已完成"
 msgid "tui.personal_memory.confirm_conditions"
 msgstr "保留条件"
 
-#. English: Mem · Save? {pending}
-#. chrys-meta={"fingerprint":"f26840adcbce1f76b24fdd382d65b5c06f5b19152307e36c9fdea9f5f86926fd","multiline":false,"placeholders":["pending"]}
+#. English: Other suggestions ({pending})
+#. chrys-meta={"fingerprint":"a77047f5478819afad90ee9357a6e9925141143846c42c818d12c9c3fda4df7c","multiline":false,"placeholders":["pending"]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
-msgid "tui.personal_memory.consent_badge"
-msgstr "记忆 · 待存 {pending}"
+msgid "tui.personal_memory.consent_candidates"
+msgstr "其他候选建议（{pending}）"
 
 #. English: Save all
 #. chrys-meta={"fingerprint":"0d394536e5a7de41f9226e78d95559381cbe342c38cb7019a42f1c6f78b2d9da","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.consent_confirm_binding"
 msgstr "全部保存"
+
+#. English: Discard
+#. chrys-meta={"fingerprint":"33905600ad4c923bc409677370cab1f223df19a44e49e594b447be0c1e744078","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.consent_discard"
+msgstr "丢弃"
 
 #. English: Drop all (n)
 #. chrys-meta={"fingerprint":"a77bb1ad8e95c17b25591ecfe67eca3fdc73c8ebcd1d87eeb65aa154849883ec","multiline":false,"placeholders":[]}
@@ -10715,6 +10721,20 @@ msgstr "暂无待确认的记忆。"
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.consent_full"
 msgstr "请先在 /memory pending 中处理待确认提案，再重试。"
+
+#. English: {count} memory proposal awaits review. Open /memory pending.
+#. English-plural: {count} memory proposals await review. Open /memory pending.
+#. chrys-meta={"fingerprint":"49b207a1f7f4a0487c5623177dfe2495888c3132d412c1fc1ae17fc72c529403","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.consent_notice"
+msgid_plural "tui.personal_memory.consent_notice#plural"
+msgstr[0] "有 {count} 条记忆提案待审核，点击底栏或输入 /memory pending。"
+
+#. English: From chat {session}
+#. chrys-meta={"fingerprint":"e6533d501a64cae2376051904bb79288b6c5e5149f974752a4a5aff9a36a940f","multiline":false,"placeholders":["session"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.consent_origin"
+msgstr "来自会话 {session}"
 
 #. English: {count} waiting for your answer
 #. English-plural: {count} waiting for your answer
@@ -10742,12 +10762,11 @@ msgstr "全部保存（y）"
 msgid "tui.personal_memory.consent_span"
 msgstr "来自：“{span}”"
 
-#. English: Waiting for your confirmation: {titles} — /memory confirm saves,
-#. /memory decline drops.
-#. chrys-meta={"fingerprint":"97dfff4b629088bc3530b8bff8458754159f67c2ef47132511293ad643ca5766","multiline":false,"placeholders":["titles"]}
+#. English: Pending review: {titles}. Open /memory pending.
+#. chrys-meta={"fingerprint":"73d7323a85ba746d5e43599e04902da0711143d98387a36cde0fc0dd84b23b41","multiline":false,"placeholders":["titles"]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.consent_warning"
-msgstr "等待你确认：{titles}。用 /memory confirm 保存，用 /memory decline 丢弃。"
+msgstr "待审核：{titles}。点击底栏或输入 /memory pending。"
 
 #. English: What should be remembered?
 #. chrys-meta={"fingerprint":"ba4e008187f39b879a1c90154ba0bc751d5c6ed7d257b3289ac54378a7f29fb4","multiline":false,"placeholders":[]}
@@ -11290,7 +11309,7 @@ msgstr "未开始"
 #. chrys-meta={"fingerprint":"586e63e7e229187968697635b2c7b862b6f522f6fa87665241ebdb38e2a8d752","multiline":false,"placeholders":["pending"]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.pending_badge"
-msgstr "记忆 · 待确认 {pending}"
+msgstr "记忆 · 待审核 {pending}"
 
 #. English: Across projects
 #. chrys-meta={"fingerprint":"1a218a85bdaa3895eb40034a8b6f5524105920985ab391400e0f3afd8076d55c","multiline":false,"placeholders":[]}
@@ -19351,6 +19370,9 @@ msgstr "提示已被钩子阻止。"
 
 #~ msgid "tui.notifications.save_rejected"
 #~ msgstr "无法保存通知设置；存储拒绝了：{keys}。"
+
+#~ msgid "tui.personal_memory.consent_badge"
+#~ msgstr "记忆 · 待存 {pending}"
 
 #~ msgid "tui.personal_memory.fail_other"
 #~ msgstr "本次写入被拒绝。可展开工具结果查看原因，或在 /memory 中管理。"

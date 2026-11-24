@@ -16,7 +16,6 @@ from chrys.foundation.tool_kinds import KIND_CONTEXT, KIND_FILESYSTEM_READ, TOOL
 from chrys.foundation.tool_result_metadata import TOOL_FAILED_METADATA_KEY, TOOL_RESULT_METADATA_KEY
 from chrys.kernel import Content, Message
 from chrys.kernel.compaction import EXCLUDED_KEY
-from chrys.service.personal_memory.consent import shared_queue
 from chrys.service.personal_memory.runtime import PersonalMemoryRuntime
 from chrys.service.personal_memory.store import PersonalMemoryStore
 
@@ -35,7 +34,6 @@ def _refused_or_waiting(result: str, store: PersonalMemoryStore) -> bool:
         return False
     payload = json.loads(result)
     assert payload["state"] == "awaiting-confirmation"
-    shared_queue().clear()
     return True
 
 

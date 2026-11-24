@@ -1138,8 +1138,22 @@ async def test_ordinary_entries_never_reroute_to_the_queue(tmp_path: Path, monke
         indicator = main.query_one(PersonalMemoryIndicator)
         await bus.publish(PersonalMemoryChanged(session_id="one", snapshot=state))
         await wait_for(lambda: "1 sent" in rich_plain(indicator.render()), pilot=pilot, description="recall badge")
+        label = rich_plain(indicator.render())
+        assert "Review 2" in label
         assert not card.query_one("#buddy-memory-review", Button).visible
         before = await asyncio.to_thread(store.load)
+
+        await click_when_settled(pilot, indicator, offset=(label.index("Review 2") + indicator.styles.padding.left, 0))
+        await wait_for(
+            lambda: (
+                isinstance(app.screen, PersonalMemoryScreen)
+                and app.screen.is_mounted
+                and app.screen.current_view == "candidate"
+            ),
+            pilot=pilot,
+        )
+        await pilot.press("escape")
+        await wait_for(lambda: app.screen is main, pilot=pilot)
 
         await click_when_settled(pilot, card.query_one("#buddy-memory-library", Button))
         await wait_for(

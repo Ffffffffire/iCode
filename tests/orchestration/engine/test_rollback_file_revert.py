@@ -27,10 +27,12 @@ from tests.orchestration.engine._rollback_helpers import (
     _FakeMutationTracker,
     _make_engine,
     _state_after_turns,
+    _write_session_json,
     fake_reset,
     fake_restore_factory,
     seed_turns,
 )
+from tests.support.components import plan_workspace
 from tests.support.event_capture import assert_display_message, collect_events
 
 # ===========================================================================
@@ -56,10 +58,12 @@ class TestRollbackFileRevert:
             write_lock_held: bool = False,
             after_delete: Any = None,
             before_restart: Any = None,
+            failure_hint: Any = None,
         ) -> bool:
-            _ = write_lock_held
-            assert after_delete is None
+            _ = write_lock_held, failure_hint
+            assert after_delete is not None
             assert before_restart is not None
+            await after_delete()
             lifecycle.append(f"reset:{session_id}")
             engine_services(engine).history.bind({"messages": [], "compressed_msgs": [], "turn_counter": 0})
             engine.session.turn_number = 0
@@ -67,7 +71,7 @@ class TestRollbackFileRevert:
 
         async def _fake_trajectory_rollback(*, superseded_turns: list[Any], target_turns: list[Any]) -> None:
             # The reset replaced the state with an empty one, and the bound
-            # state carried no registry to begin with, so nothing is named.
+            # state carried no registry to begin with, so the session is Unspecified.
             assert superseded_turns == []
             assert target_turns == []
             lifecycle.append("trajectory.rollback")
@@ -86,7 +90,7 @@ class TestRollbackFileRevert:
         self, tmp_path: Path, *, engine_services
     ) -> None:
         engine = _make_engine(tmp_path, engine_services=engine_services)
-        engine.session.workspace = Workspace.from_cwd(str(tmp_path))
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
         engine_services(engine).history.bind(_state_after_turns(1))
         target = tmp_path / "retained.txt"
         target.write_text("before", encoding="utf-8")
@@ -129,7 +133,7 @@ class TestRollbackFileRevert:
         self, tmp_path: Path, *, engine_services
     ) -> None:
         engine = _make_engine(tmp_path, engine_services=engine_services)
-        engine.session.workspace = Workspace.from_cwd(str(tmp_path))
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
         engine_services(engine).history.bind(_state_after_turns(1))
         selected = tmp_path / "selected.txt"
         selected.write_text("before-selected", encoding="utf-8")
@@ -156,7 +160,7 @@ class TestRollbackFileRevert:
 
     async def test_welcome_failed_restore_reports_retained_paths(self, tmp_path: Path, *, engine_services) -> None:
         engine = _make_engine(tmp_path, engine_services=engine_services)
-        engine.session.workspace = Workspace.from_cwd(str(tmp_path))
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
         engine_services(engine).history.bind(_state_after_turns(1))
         target = tmp_path / "blocked.txt"
         target.write_text("before", encoding="utf-8")
@@ -180,7 +184,7 @@ class TestRollbackFileRevert:
         self, tmp_path: Path, *, engine_services
     ) -> None:
         engine = _make_engine(tmp_path, engine_services=engine_services)
-        engine.session.workspace = Workspace.from_cwd(str(tmp_path))
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
         engine_services(engine).history.bind(_state_after_turns(1))
         first = tmp_path / "first.txt"
         first.write_text("before-first", encoding="utf-8")
@@ -203,7 +207,7 @@ class TestRollbackFileRevert:
         self, tmp_path: Path, *, engine_services
     ) -> None:
         engine = _make_engine(tmp_path, engine_services=engine_services)
-        engine.session.workspace = Workspace.from_cwd(str(tmp_path))
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
         store = await seed_turns(engine, 2, engine_services=engine_services)
 
         selected = tmp_path / "selected.txt"
@@ -235,7 +239,7 @@ class TestRollbackFileRevert:
     ) -> None:
         """A rolled-back turn with truncated detection and zero recorded rows still warns."""
         engine = _make_engine(tmp_path, engine_services=engine_services)
-        engine.session.workspace = Workspace.from_cwd(str(tmp_path))
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
         engine_services(engine).history.bind(_state_after_turns(1))
         tracker = MutationTracker(SnapshotStore(tmp_path / "mutation_store"))
         tracker.start_turn(1)
@@ -256,7 +260,7 @@ class TestRollbackFileRevert:
     ) -> None:
         """The incomplete-detection caveat fires even when every known candidate restored."""
         engine = _make_engine(tmp_path, engine_services=engine_services)
-        engine.session.workspace = Workspace.from_cwd(str(tmp_path))
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
         store = await seed_turns(engine, 2, engine_services=engine_services)
 
         target = tmp_path / "restored.txt"
@@ -282,7 +286,7 @@ class TestRollbackFileRevert:
     ) -> None:
         """Truncated detection on a turn the rollback keeps does not trigger the caveat."""
         engine = _make_engine(tmp_path, engine_services=engine_services)
-        engine.session.workspace = Workspace.from_cwd(str(tmp_path))
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
         store = await seed_turns(engine, 2, engine_services=engine_services)
 
         target = tmp_path / "restored.txt"
@@ -320,8 +324,9 @@ class TestRollbackFileRevert:
             write_lock_held: bool = False,
             after_delete: Any = None,
             before_restart: Any = None,
+            failure_hint: Any = None,
         ) -> bool:
-            _ = write_lock_held, after_delete, before_restart
+            _ = write_lock_held, after_delete, before_restart, failure_hint
             return False
 
         # Record the call itself, not what it was told: a welcome rollback passes
@@ -372,8 +377,9 @@ async def test_rollback_welcome_reverts_selected_paths_and_reports_changed_files
         write_lock_held: bool = False,
         after_delete: Any = None,
         before_restart: Any = None,
+        failure_hint: Any = None,
     ) -> bool:
-        _ = write_lock_held, before_restart
+        _ = write_lock_held, before_restart, failure_hint
         reset_calls.append(session_id)
         if after_delete is not None:
             await after_delete()
@@ -459,11 +465,11 @@ async def test_rollback_reverts_explicit_turn_ids_above_target(
     snap_dir = session_dir / "snapshots"
     snap_dir.mkdir(parents=True)
     (session_dir / "session.json").write_text("{}", encoding="utf-8")
-    (snap_dir / "turn_3.json").write_text("{}", encoding="utf-8")
+    _write_session_json(snap_dir / "turn_3.json")
 
     restore_calls: list[tuple[str, bool]] = []
 
-    async def fake_restore(event) -> None:
+    async def fake_restore(event, *, for_rollback: bool = False) -> None:
         restore_calls.append((event.session_id, event.apply_saved_model))
 
     monkeypatch.setattr(engine.lifecycle, "on_session_restore", fake_restore)

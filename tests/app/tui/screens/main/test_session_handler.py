@@ -6,33 +6,131 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Coroutine
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import pytest
 
-from chrys.app.tui.i18n import LocaleController
+from chrys.app.tui.screens.dialogs.agent_load import AgentLoadDialog
+from chrys.app.tui.screens.main.screen import MainScreen
+from chrys.app.tui.screens.main.session_handlers import RestoreRequest
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, RunState
 from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotRef, file_snapshot_inline_char_limit
-from chrys.foundation.branding import APP_DISPLAY_NAME
-from chrys.foundation.config.settings import Settings
+from chrys.app.tui.widgets.chat.messages import ErrorMessage, UserMessage
+from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     Error,
     SessionFork,
     SessionForked,
+    SessionReady,
+    SessionRestored,
 )
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.util.session_ids import session_short_id
+from chrys.kernel import Message
+from chrys.orchestration.engine.build import builder
+from chrys.service.llm.clients import create_client
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource
 from chrys.service.state.store import JsonFileStateStore
+from chrys.service.workspaces.registry import RegistrySnapshot, WorkspaceRegistryError
+from tests.support.event_capture import capture_event_sequence
+from tests.support.rollback_spec import SpecClient, answer, ask, start_engine
+from tests.support.tui_app_harness import make_chrys_app
 from tests.support.tui_helpers import (
     main_screen_state_at,
     make_session_handler,
     status_text,
 )
+from tests.support.waiting import wait_for
+
+
+@pytest.mark.parametrize("action", ["rollback", "resume", "new", "clear", "restore-workspace"])
+async def test_failed_session_load_after_close_clears_the_transcript_and_shows_the_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine, action: str
+) -> None:
+    store = JsonFileStateStore(tmp_path / "state")
+    engine = await start_engine(agent_engine, monkeypatch, tmp_path, store, SpecClient([answer("one"), answer("two")]))
+    engine.session.surface = SessionSurface.TUI
+    await ask(engine, "first")
+    await ask(engine, "second")
+    sid = engine.session_id
+    assert sid is not None
+    monkeypatch.setattr(
+        "chrys.app.tui.util.git_branch.GitBranchMonitor._start_observer", lambda _monitor, _target: None
+    )
+    app = make_chrys_app(tmp_path / "state", engine=engine, event_bus=engine.event_bus, state_store=store)
+    async with app.run_test() as pilot:
+        screen = app.screen
+        assert isinstance(screen, MainScreen)
+        await screen._sessions.do_session_restore(sid)
+        assert [message.text for message in screen.query(UserMessage)] == ["first", "second"]
+        if action in {"resume", "restore-workspace"}:
+            await store.save_session("another-session", {"messages": [Message("user", ["resume target"])]})
+
+        build_failure = RuntimeError("build failed")
+        async with capture_event_sequence(engine.event_bus, Error, SessionReady, SessionRestored) as events:
+            with monkeypatch.context() as patch:
+                if action == "restore-workspace":
+                    workspace = store.workspace_registry.create("Team", str(tmp_path))
+                    patch.setattr(
+                        engine.loader, "install", create_autospec(engine.loader.install, side_effect=build_failure)
+                    )
+                    with pytest.raises(WorkspaceRegistryError, match="build failed"):
+                        await screen._sessions.do_session_restore("another-session", workspace_id=workspace.id)
+                    assert (
+                        store.workspace_registry.snapshot().workspace_id_for_session("another-session") == workspace.id
+                    )
+                else:
+                    patch.setattr(builder, "create_client", create_autospec(create_client, side_effect=build_failure))
+                    if action == "rollback":
+                        screen.action_show_rollback("to 1")
+                    elif action == "resume":
+                        await screen._resume_session("").wait()
+                    elif action == "new":
+                        await screen._sessions.create_new_session()
+                    else:
+                        await screen._sessions.delete_current_and_new(sid)
+                await wait_for(
+                    lambda: any(isinstance(event, Error) for event in events),
+                    pilot=pilot,
+                    description="terminal session load error",
+                )
+            (failure,) = events
+            assert isinstance(failure, Error)
+            assert (failure.code, failure.session_id) == (
+                "workspace_membership_saved_open_failed" if action == "restore-workspace" else "session_restore_failed",
+                "another-session" if action in {"resume", "restore-workspace"} else sid,
+            )
+
+        assert isinstance(app.screen, AgentLoadDialog)
+        await pilot.press("escape")
+        await wait_for(lambda: app.screen is screen, pilot=pilot, description="load failure dialog dismissed")
+        assert engine.session_id is None
+        assert screen.chat_session_id == ""
+        assert not screen.query(UserMessage)
+        error = screen.query_one(ErrorMessage)
+        if action == "restore-workspace":
+            expected = failure.message
+        elif action in {"new", "clear"}:
+            expected = "Could not start a new session: build failed"
+        else:
+            expected = "Failed to reopen the session: build failed"
+        assert error._text == expected
+        assert not error.query(".status-action-btn")
+        assert not screen.query_one(InputBar).retry_mode
+
+        if action == "clear":
+            assert not (store.session_dir(sid) / "session.json").exists()
+        else:
+            await screen._sessions.do_session_restore(sid)
+            expected = ["first"] if action == "rollback" else ["first", "second"]
+            assert [message.text for message in screen.query(UserMessage)] == expected
 
 
 def test_do_session_restore_ignores_running_agent() -> None:
@@ -91,6 +189,38 @@ def test_do_session_restore_can_bypass_loading_guard_for_startup_restore() -> No
     assert len(published) == 1
     assert published[0].session_id == "startup-session"
     assert published[0].apply_saved_model is True
+
+
+async def test_declining_startup_workspace_keeps_the_legacy_checkpoint_in_place(tmp_path: Path) -> None:
+    store = JsonFileStateStore(tmp_path / "sessions")
+    session_id = "12345678abcd"
+    missing_cwd = tmp_path / "moved"
+    await store.save_session(session_id, {"messages": []}, primary_cwd=str(missing_cwd))
+    primary = store.session_dir(session_id) / "session.json"
+    legacy = store.sessions_root / f"{session_id}.json"
+    primary.replace(legacy)
+    primary.with_suffix(".json.bak").unlink()
+    original = legacy.read_bytes()
+    resolved = await store.resolve_startup_session(session_id)
+    assert resolved is not None
+
+    async def decline(path: str, workspace_restore: bool) -> None:
+        assert path == str(missing_cwd)
+        assert not workspace_restore
+        assert legacy.is_file() and not primary.exists()
+
+    async def unexpected_publish(event: object) -> None:
+        pytest.fail(f"Restore was published after the workspace prompt was declined: {event!r}")
+
+    screen = SimpleNamespace(
+        _state=MainScreenState(),
+        _services=MainScreenServices(bus=SimpleNamespace(publish=unexpected_publish), state_store=store),
+    )
+    handler = make_session_handler(screen)
+    handler._callbacks = replace(handler._callbacks, choose_missing_working_dir=decline)
+    result = await handler.do_session_restore(session_id, saved_cwd=resolved.primary_cwd)
+    assert result is RestoreRequest.DECLINED
+    assert legacy.read_bytes() == original and not primary.exists()
 
 
 def test_do_session_restore_disables_saved_model_when_startup_model_is_explicit() -> None:
@@ -175,6 +305,8 @@ def _resume_screen(
         async def list_sessions(self) -> list[object]:
             raise AssertionError("resume must not scan list_sessions()")
 
+        workspace_registry = SimpleNamespace(snapshot=RegistrySnapshot)
+
     async def publish(event: object) -> None:
         published.append(event)
 
@@ -197,7 +329,7 @@ def test_resume_last_session_opens_modal_before_lookup_and_restores_latest() -> 
     restoring: list[bool] = []
     screen = _resume_screen(latest="latest-session", calls=calls, published=published, restoring=restoring)
 
-    asyncio.run(make_session_handler(screen).resume_last_session())
+    asyncio.run(make_session_handler(screen).resume_session())
 
     assert [name for name, _ in calls] == ["lookup_modal", "load_latest", "restore_modal"]
     assert ("restore_modal", "latest-session") in calls
@@ -223,7 +355,7 @@ def test_resume_last_session_modal_is_open_while_lookup_blocks() -> None:
             lookup_release=release,
         )
         handler = make_session_handler(screen)
-        task = asyncio.create_task(handler.resume_last_session())
+        task = asyncio.create_task(handler.resume_session())
         await started.wait()
         assert calls == [("lookup_modal", ""), ("load_latest", None)]
         assert published == []
@@ -242,7 +374,7 @@ def test_resume_last_session_without_sessions_closes_modal_and_notifies() -> Non
     restoring: list[bool] = []
     screen = _resume_screen(latest=None, calls=calls, published=published, restoring=restoring)
 
-    asyncio.run(make_session_handler(screen).resume_last_session())
+    asyncio.run(make_session_handler(screen).resume_session())
 
     assert [name for name, _ in calls] == ["lookup_modal", "load_latest", "cancel", "notify"]
     assert calls[-1][1][1] == "warning"
@@ -259,7 +391,7 @@ def test_resume_last_session_lookup_failure_cleans_up() -> None:
         latest=RuntimeError("index exploded"), calls=calls, published=published, restoring=restoring
     )
 
-    asyncio.run(make_session_handler(screen).resume_last_session())
+    asyncio.run(make_session_handler(screen).resume_session())
 
     assert ("cancel", None) in calls
     assert ("debug", ("SessionRestore", "failed to look up latest session: index exploded")) in calls
@@ -275,7 +407,7 @@ def test_resume_last_session_ignores_running_or_loading_agent() -> None:
     screen = _resume_screen(latest="ignored", calls=calls, published=published)
     screen._state.run.agent_running = True
 
-    asyncio.run(make_session_handler(screen).resume_last_session())
+    asyncio.run(make_session_handler(screen).resume_session())
 
     assert calls == []
     assert published == []
@@ -369,13 +501,7 @@ def test_session_fork_dialog_hides_new_window_over_ssh(monkeypatch: pytest.Monke
     assert loading == [True]
 
 
-def test_on_session_forked_routes_dialog_results(monkeypatch: pytest.MonkeyPatch) -> None:
-    launcher_calls: list[tuple[str, str | None]] = []
-    monkeypatch.setattr(
-        "chrys.app.tui.terminal.launcher.launch_new_chrys_window",
-        lambda session_id, *, cwd=None: launcher_calls.append((session_id, cwd)),
-    )
-
+def test_on_session_forked_routes_dialog_results() -> None:
     def run_case(
         result: str, new_session_id: str
     ) -> tuple[list[str], list[str], list[tuple[str, str, str]], list[bool]]:
@@ -436,6 +562,8 @@ def test_on_session_forked_routes_dialog_results(monkeypatch: pytest.MonkeyPatch
             )
         )
         assert pushes[0]._state == "success"
+        assert pushes[0]._fork_id == new_session_id
+        assert pushes[0]._cwd == "/workspace"
         assert loading == [True, False]
         callbacks[0](result)
         for worker in started_workers:
@@ -459,70 +587,6 @@ def test_on_session_forked_routes_dialog_results(monkeypatch: pytest.MonkeyPatch
     assert [status_text(message) for message in flashes] == [f"Opened fork: {session_short_id('fork-window')}"]
     assert restores == []
     assert notifications == [("Fork", "information", f"Created fork {session_short_id('fork-window')}")]
-    assert loading == [True, False, False]
-    assert launcher_calls == [("fork-window", "/workspace")]
-
-
-def test_on_session_forked_new_window_launcher_failure_warns(monkeypatch: pytest.MonkeyPatch) -> None:
-    pushes: list[object] = []
-    callbacks: list[object] = []
-    notifications: list[tuple[str, str, str]] = []
-    loading: list[bool] = []
-
-    class _FakeStatusBar:
-        def flash(self, _message: str) -> None:
-            raise AssertionError("status flash should not run on launcher failure")
-
-    def query_one(cls: type) -> object:
-        if cls.__name__ == "ChatPanel":
-            return SimpleNamespace(session_id="current-session")
-        if cls.__name__ == "StatusBar":
-            return _FakeStatusBar()
-        raise AssertionError(cls)
-
-    def push_screen(dialog: object, callback=None) -> None:
-        pushes.append(dialog)
-        callbacks.append(callback)
-
-    monkeypatch.setenv("SSH_TTY", "/dev/pts/1")
-    from chrys.app.tui.terminal import launcher
-
-    with pytest.raises(launcher.TerminalLaunchError) as captured:
-        launcher.launch_new_chrys_window("probe")
-
-    def raise_launch_error(_session_id: str, *, cwd: str | None = None) -> None:
-        del cwd
-        raise captured.value
-
-    monkeypatch.setattr("chrys.app.tui.terminal.launcher.launch_new_chrys_window", raise_launch_error)
-    screen = SimpleNamespace(
-        app=SimpleNamespace(push_screen=push_screen),
-        query_one=query_one,
-        notify=lambda message, *, title, severity="information", **_kwargs: notifications.append(
-            (title, severity, message)
-        ),
-        _set_agent_loading=loading.append,
-        _state=main_screen_state_at("/workspace"),
-        _debug=lambda *_args: None,
-    )
-    handler = make_session_handler(screen, locale_controller=LocaleController(Settings(locale="zh-Hans")))
-
-    asyncio.run(handler._open_session_fork_dialog("current-session"))
-    asyncio.run(
-        handler.on_session_forked(
-            SessionForked(
-                session_id="current-session",
-                parent_session_id="current-session",
-                new_session_id="fork-window",
-            )
-        )
-    )
-    callbacks[0]("new_window")
-
-    assert notifications == [
-        ("Fork", "information", f"Created fork {session_short_id('fork-window')}"),
-        ("Fork", "warning", f"当前环境无法打开新的 {APP_DISPLAY_NAME} 窗口。"),
-    ]
     assert loading == [True, False, False]
 
 

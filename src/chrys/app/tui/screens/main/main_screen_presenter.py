@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any
 
 from chrys.app.tui.screens.main.ports import (
@@ -48,6 +49,9 @@ class MainScreenPresenter:
 
     def apply_retry_started(self, note_message_id: str | None, opening_item_id: str | None) -> None:
         self._view.apply_retry_started(note_message_id, opening_item_id)
+
+    async def clear_settled_status(self) -> None:
+        await self._view.clear_settled_status()
 
     def set_tool_info(self, trail: StatusTrail) -> None:
         self._view.set_tool_info(trail)
@@ -164,6 +168,12 @@ class MainScreenPresenter:
 
     async def change_shell_directory(self, cwd: str) -> None:
         await self._view.change_shell_directory(cwd)
+
+    async def sync_workspace_cwd(self, cwd: str, *, change_shell: bool = True) -> None:
+        self.set_input_paste_cwd(cwd)
+        self.set_chat_workspace_cwd(cwd)
+        if change_shell and os.path.isdir(cwd):
+            await self.change_shell_directory(cwd)
 
     def reset_context_usage(self, max_context_tokens: int = 0) -> None:
         self._view.reset_context_usage(max_context_tokens)

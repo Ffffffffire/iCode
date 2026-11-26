@@ -15,16 +15,15 @@ from pathlib import Path
 from typing import Any, Final
 
 from rich.cells import cell_len
-from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from chrys.app.cli import headless
+from chrys.app.cli import display, headless
 from chrys.app.cli.display import counted, one_line, shown_path
 from chrys.app.cli.headless import EXIT_INTERRUPTED, PreparedRuntime
 from chrys.app.cli.launch_cwd import LAUNCH_CWD_MISSING_CODE, launch_cwd_missing_message
 from chrys.app.cli.progress import ProgressWriter, WorkflowProgress, guarded, progress_console
-from chrys.app.parsing import SanitizingArgumentParser, add_help_option, default_to_list
+from chrys.app.parsing import SanitizingArgumentParser, add_help_option, add_startup_session_option, default_to_list
 from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
 from chrys.foundation.config.settings import DEFAULT_AGENT_PROFILE
 from chrys.foundation.events.types import WorkflowRunAccepted
@@ -106,7 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--input", metavar="TEXT", default="", help="Input text handed to the workflow's start node (default: empty)"
     )
-    run_parser.add_argument("-s", "--session", default=None, help="Optional session id to restore before running")
+    add_startup_session_option(run_parser)
     run_parser.add_argument(
         "--trust",
         action="store_true",
@@ -186,7 +185,7 @@ def _list_command(args: argparse.Namespace) -> int:
 
 
 def _print_workflows(rows: list[_WorkflowRow]) -> None:
-    console = Console(file=sys.stdout, highlight=False)
+    console = display.stdout_console()
     if not rows:
         console.print(Text("No workflows found."))
         return

@@ -214,11 +214,11 @@ async def test_prepare_probes_the_default_interpreter_and_fingerprints_it() -> N
     assert prepared.executable == sys.executable
     assert prepared.python_version == platform.python_version()
     assert prepared.implementation == platform.python_implementation()
-    assert (prepared.platform, prepared.libc) == (sys.platform, platform.libc_ver()[0])
-    if get_platform().is_windows:
-        assert prepared.machine
-    else:
-        assert prepared.machine == platform.machine()
+    assert (prepared.platform, prepared.machine, prepared.libc) == (
+        sys.platform,
+        platform.machine(),
+        platform.libc_ver()[0],
+    )
     assert prepared.sdk_digest == "d" * 64
     assert len(prepared.environment_fingerprint) == 64
     assert await manager.prepare(DefaultPlan(EMPTY, sys.executable)) == prepared

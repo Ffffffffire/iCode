@@ -18,8 +18,10 @@ from chrys.kernel import Message
 from chrys.orchestration.engine.assembly import assemble_agent_engine
 from chrys.orchestration.engine.engine import AgentEngine
 from chrys.orchestration.engine.state.machine import EngineState, Trigger
-from chrys.service.mutations.types import RollbackPlan
+from chrys.orchestration.engine.workspaces import MembershipWrite, WorkspacePlan
+from chrys.service.mutations.types import RestoreOutcome, RestoreResult, RollbackPlan
 from chrys.service.profiles.agents.schema import AgentProfile
+from chrys.service.state.serializers import serialize_message
 from chrys.service.state.store import JsonFileStateStore, atomic_copy_file
 from tests.support.event_capture import collect_events
 from tests.support.loaded_agents import install_loaded_agent
@@ -60,11 +62,13 @@ def _make_engine(
 
 
 def _write_session_json(path: Path, messages: list[dict[str, Any]] | None = None) -> None:
-    """Write a minimal session.json so ``_write_rollback_snapshot`` has something to copy."""
+    """Write a minimal checkpoint with restorable history for snapshot tests."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if messages is None:
+        messages = [serialize_message(Message("user", ["saved conversation"]))]
     data = {
         "meta": {"session_id": "rb_test", "agent_profile": "p"},
-        "state": {"messages": messages or [], "compressed_msgs": []},
+        "state": {"messages": messages, "compressed_msgs": []},
     }
     path.write_text(json.dumps(data), encoding="utf-8")
 
@@ -132,7 +136,7 @@ def fake_restore_factory(
 ) -> Callable[[Any], Awaitable[None]]:
     """``on_session_restore`` stand-in that reloads the swapped session from ``store``."""
 
-    async def _fake_restore(event: Any) -> None:
+    async def _fake_restore(event: Any, *, for_rollback: bool = False) -> None:
         loaded = await store.load_session(event.session_id)
         assert loaded is not None
         engine_services(engine).history.bind(loaded)
@@ -150,8 +154,9 @@ def fake_reset(engine: AgentEngine, *, engine_services) -> Callable[..., Awaitab
         write_lock_held: bool = False,
         after_delete: Any = None,
         before_restart: Any = None,
+        failure_hint: Any = None,
     ) -> bool:
-        _ = write_lock_held, before_restart
+        _ = write_lock_held, before_restart, failure_hint
         engine_services(engine).workspace_change_tracker.reset_for_restart()
         if after_delete is not None:
             await after_delete()
@@ -169,8 +174,13 @@ def fake_start_factory(engine: AgentEngine) -> Callable[..., Awaitable[None]]:
         operation: str = "startup",
         staged_loaded: LoadedSettings | None = None,
         session: Mapping[str, Any] | None = None,
+        workspace_plan: WorkspacePlan | None = None,
+        commit_workspace: MembershipWrite | None = None,
     ) -> None:
+        assert commit_workspace is None
         engine.session.agent_profile = profile
+        if workspace_plan is not None:
+            engine.session.install_workspace(workspace_plan)
         install_loaded_agent(engine, bindings=_StubExec())  # type: ignore[assignment]
         if staged_loaded is not None:
             engine.settings_handle.install_prepared(engine.settings_handle.prepare(staged_loaded, session=session))
@@ -182,11 +192,6 @@ def fake_start_factory(engine: AgentEngine) -> Callable[..., Awaitable[None]]:
 class _FakeTurn:
     turn_id: int
     detection_truncated: bool = False
-
-
-@dataclass
-class _FakeRestoreResult:
-    changed: bool
 
 
 class _FakeMutationTracker:
@@ -212,6 +217,6 @@ class _FakeMutationTracker:
         *,
         only_paths: set[str] | None = None,
         plan: RollbackPlan | None = None,
-    ) -> list[_FakeRestoreResult]:
+    ) -> list[RestoreResult]:
         self.rollback_calls.append((turn_ids, only_paths))
-        return [_FakeRestoreResult(changed=True), _FakeRestoreResult(changed=False)]
+        return [RestoreResult("changed", RestoreOutcome.APPLIED), RestoreResult("matched", RestoreOutcome.NOOP)]

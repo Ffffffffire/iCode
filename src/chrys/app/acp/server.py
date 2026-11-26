@@ -138,6 +138,7 @@ ACP_EXTENSION_METHODS: tuple[str, ...] = (
     "profiles/models/read",
     "profiles/models/write",
     "profiles/models/delete",
+    "providers/models/list",
     "mcp/test",
     "mcp/list",
     "skills/list",
@@ -516,42 +517,56 @@ class ChrysAcpServer:
                 mcp_servers=mcp_servers,
                 warnings=warnings,
             )
-            session = result.session
-            # One cleanup scope for everything after the load: a session this
-            # request created must not stay in the active map when any of the
-            # follow-up sends — warnings included — loses the client, nor when
-            # the request task is cancelled mid-establishment.
-            try:
-                if not result.reused_existing:
-                    # A reused active session already has a title watcher from
-                    # the request that created it.
-                    await self._watch_session_titles(session)
-                    await self._watch_nested_wait_cancellations(session)
-                if self._client is not None:
-                    for warning in warnings:
-                        await self._send_warning(session.session_id, warning)
-                    await self._send_session_restored(session.session_id)
-                    # The client now shows the replayed ids, which a bare retry may withdraw.
-                    session.answer_message_ids = await replay_session_history(
-                        self._client,
-                        self._manager.state_store,
-                        session.session_id,
-                        prefer_recovery=result.recovered_from_sidecar,
-                        tool_kind_resolver=self._manager.tool_kind_resolver(session.session_id),
-                    )
-                    await self._send_runtime_update(session.session_id)
-                    await self._send_plan_update(session.session_id)
-            except BaseException:
-                if not result.reused_existing:
-                    with contextlib.suppress(Exception):
-                        await self._manager.close(session.session_id)
-                raise
         except Exception as exc:
+            if self._client is not None:
+                for warning in warnings:
+                    with contextlib.suppress(Exception):
+                        await self._send_warning(warning.session_id or session_id, warning)
             raise _request_error(exc) from exc
-        return acp_schema.LoadSessionResponse(
-            modes=self._session_mode_state(session.session_id),
-            models=self._session_model_state(session.session_id),
-        )
+        session = result.session
+
+        def check_active() -> None:
+            if self._manager.get(session.session_id) is not session:
+                raise AcpSessionError(f"ACP session is not active: {session.session_id}")
+
+        try:
+            if not result.reused_existing:
+                check_active()
+                await self._watch_session_titles(session)
+                check_active()
+                await self._watch_nested_wait_cancellations(session)
+            if self._client is not None:
+                for warning in warnings:
+                    check_active()
+                    await self._send_warning(session.session_id, warning)
+                check_active()
+                await self._send_session_restored(session.session_id)
+                check_active()
+                answer_message_ids = await replay_session_history(
+                    self._client,
+                    self._manager.state_store,
+                    session.session_id,
+                    prefer_recovery=result.recovered_from_sidecar,
+                    tool_kind_resolver=session.host.engine.tool_kind_for_name,
+                    check_active=check_active,
+                )
+                check_active()
+                session.answer_message_ids = answer_message_ids
+                await self._send_runtime_update(session.session_id)
+                check_active()
+                await self._send_plan_update(session.session_id)
+            check_active()
+            return acp_schema.LoadSessionResponse(
+                modes=self._session_mode_state(session.session_id),
+                models=self._session_model_state(session.session_id),
+            )
+        except BaseException as exc:
+            if not result.reused_existing:
+                with contextlib.suppress(Exception):
+                    await self._manager.close(session.session_id, expected=session)
+            if isinstance(exc, Exception):
+                raise _request_error(exc) from exc
+            raise
 
     async def list_sessions(
         self,
@@ -1097,10 +1112,17 @@ class ChrysAcpServer:
             primary_cwd = _string_param(params, "primaryCwd") or _string_param(params, "primary_cwd")
             if not primary_cwd:
                 raise invalid_params({"details": "primaryCwd is required."})
+            # Sent even when the change fails: an unreadable workspace list is told once per session.
+            warnings = []
+
             try:
-                result = await self._manager.set_workspace(session_id, primary_cwd)
+                result = await self._manager.set_workspace(session_id, primary_cwd, warnings=warnings)
             except Exception as exc:
                 raise _request_error(exc) from exc
+            finally:
+                for warning in warnings:
+                    with contextlib.suppress(Exception):
+                        await self._send_warning(session_id, warning)
             # A workspace change soft-restarts the agent, which can alter skills,
             # MCP/runtime details, memory, and workspace-loaded context — push the
             # refreshed runtime so the client doesn't keep stale state.
@@ -1167,6 +1189,14 @@ class ChrysAcpServer:
                 return self._manager.delete_model_profile(profile_id)
             except Exception as exc:
                 raise _request_error(exc) from exc
+        if method == "providers/models/list":
+            from chrys.app.acp.model_discovery import list_provider_models
+
+            return await list_provider_models(
+                _dict_param(params, "connection"),
+                _optional_string_param(params, "profileId"),
+                self._manager.get_model_profile,
+            )
         if method == "mcp/test":
             config = _dict_param(params, "server")
             try:

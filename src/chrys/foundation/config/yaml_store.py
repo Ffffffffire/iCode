@@ -384,7 +384,7 @@ def read_yaml_doc(
     return read_yaml_document(path, backup=backup, lock_timeout=lock_timeout).doc
 
 
-def read_yaml_doc_readonly(path: Path, *, strict: bool = False) -> dict[str, Any] | None:
+def read_yaml_doc_readonly(path: Path, *, strict: bool = False, shown_as: Path | None = None) -> dict[str, Any] | None:
     """Read the YAML mapping at *path* with no lock, no backup and no repair.
 
     For documents Chrys does not own — a repository's ``.chrys/settings.yaml``
@@ -401,10 +401,12 @@ def read_yaml_doc_readonly(path: Path, *, strict: bool = False) -> dict[str, Any
     caller's trust domain (the working directory the user chose to open).
 
     Missing files return ``None``. For refused or malformed files strict
-    reads raise and ordinary reads return ``None``.
+    reads raise and ordinary reads return ``None``; the error names the file
+    as *shown_as* when the caller reads it through another spelling.
     """
+    shown = shown_as if shown_as is not None else path
     raw = _read_bytes_untrusted(path)
-    result = _parse(raw, required_at=path if strict else None)
+    result = _parse(raw, required_at=shown if strict else None)
     if strict and result is None:
         try:
             path.lstat()
@@ -412,9 +414,9 @@ def read_yaml_doc_readonly(path: Path, *, strict: bool = False) -> dict[str, Any
             return None
         except OSError as exc:
             raise ConfigDocumentError(
-                _UNREADABLE.bind(path=DisplayPath(path), detail=exc.strerror or str(exc))
+                _UNREADABLE.bind(path=DisplayPath(shown), detail=exc.strerror or str(exc))
             ) from exc
-        raise ConfigDocumentError(_INVALID_WORKDIR.bind(path=DisplayPath(path)))
+        raise ConfigDocumentError(_INVALID_WORKDIR.bind(path=DisplayPath(shown)))
     return result
 
 
@@ -482,6 +484,7 @@ def update_yaml_doc(
     mutator: Callable[[dict[str, Any]], dict[str, Any] | None],
     *,
     lock_timeout: float = LOCK_TIMEOUT_SECONDS,
+    before_write: Callable[[Path, bytes | None], None] | None = None,
     committed: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Apply *mutator* to the document at *path* under an exclusive lock.
@@ -492,10 +495,13 @@ def update_yaml_doc(
 
     *mutator* receives the freshly read primary (an empty dict when absent) and returns the document to commit. If
     it raises or returns None, neither file is written.
+    *before_write*, when given, receives the target and original bytes before the commit, under the same lock.
 
     Returns the committed document.
     """
-    return _update_yaml_doc(path, mutator, _dump, lock_timeout=lock_timeout, committed=committed)
+    return _update_yaml_doc(
+        path, mutator, _dump, lock_timeout=lock_timeout, before_write=before_write, committed=committed
+    )
 
 
 def migrate_yaml_doc(
@@ -506,10 +512,15 @@ def migrate_yaml_doc(
     before_write: Callable[[Path, bytes | None], None] | None = None,
     committed: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Preserve key order and optionally look for migration candidates before locking."""
+    """Preserve key order and probe for migration candidates under the document lock."""
     if needs_edit is not None:
         # A probe cannot seed fallback settings while another writer owns the lock.
-        current, _ = _primary(path.resolve(), remember=False)
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return {}
+        with _read_guard(path, LOCK_TIMEOUT_SECONDS):
+            current, _ = _primary(path.resolve(), remember=False)
         if current is None or not needs_edit(current):
             return current if current is not None else {}
     return _update_yaml_doc(

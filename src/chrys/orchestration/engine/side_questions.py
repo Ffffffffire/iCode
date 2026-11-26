@@ -22,6 +22,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.side_questions import SideQuestionEntry
+from chrys.foundation.models.workspace import session_workdirs
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
 from chrys.orchestration.engine.run.turn_hooks import usage_payload
@@ -90,12 +91,20 @@ class SideQuestions:
         self._store = state_store
         self._lease = lease
         self._memory_session = ""
+        self._unsaved_answer_session_id: str | None = None
         self._memory_entries: tuple[SideQuestionEntry, ...] = ()
         self._active: _Question | None = None
         self._run_tasks: set[asyncio.Task[None]] = set()
         self._commit_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
         self._writes_cancelled = threading.Event()
+
+    @property
+    def blocks_takeover(self) -> bool:
+        """An answer can outlive its failed save as the only copy in this window."""
+        return bool(self._run_tasks or self._commit_tasks) or (
+            self._unsaved_answer_session_id is not None and self._unsaved_answer_session_id == self._session.session_id
+        )
 
     async def subscribe(self) -> None:
         await self._bus.subscribe(SideQuestionRequested, self.request)
@@ -132,7 +141,7 @@ class SideQuestions:
             agent_display_name=agent.display_name if agent else "",
             agent_profile_id=agent.id if agent else "",
             primary_cwd=workspace.primary_cwd if workspace else "",
-            working_dirs=tuple(directory.path for directory in workspace.working_dirs) if workspace else (),
+            working_dirs=tuple(directory.path for directory in session_workdirs(workspace)) if workspace else (),
             model_provider=profile.provider,
             model_api_style=profile.api_style or "",
             model_id=profile.model_id,
@@ -282,6 +291,7 @@ class SideQuestions:
         except Exception:
             logger.warning("Failed to save side question history", exc_info=True)
             if not active.writes_cancelled.is_set():
+                self._unsaved_answer_session_id = active.emitter.origin.session_id
                 await active.emitter.publish(InvocationSideQuestionFailed(origin=active.emitter.origin, kind="save"))
 
     async def read_history(self, event: SideQuestionHistoryRequested) -> None:
@@ -347,6 +357,7 @@ class SideQuestions:
         self._writes_cancelled.set()
         self._writes_cancelled = threading.Event()
         self._memory_session, self._memory_entries = "", ()
+        self._unsaved_answer_session_id = None
         await self._stop(tuple(self._run_tasks | self._commit_tasks))
 
     async def _stop(self, tasks: tuple[asyncio.Task[None], ...]) -> None:

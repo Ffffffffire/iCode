@@ -7,7 +7,8 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-from collections.abc import Callable
+import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -59,7 +60,7 @@ from chrys.app.tui.widgets.chrome.status_bar import (
     STATUS_THINKING,
 )
 from chrys.app.tui.widgets.sidebar.context import ContextUsageState
-from chrys.foundation.errors.display import DISPLAY_WITH_HINT
+from chrys.foundation.errors.display import with_display_hint
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentLoadFinished,
@@ -128,6 +129,7 @@ from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.text.draft_references import image_labels_to_paths
 from chrys.foundation.tool_result_metadata import canonical_tool_result_status
 from chrys.orchestration.engine.run.attachments import replace_image_mentions_with_paths
+from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
 from chrys.orchestration.workdir_migration import MIGRATION_NOTICE
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mutations.types import FileHashDiff
@@ -191,13 +193,11 @@ _SESSION_CLEAR_FAILED_CODE = "session_clear_failed"
 logger = logging.getLogger(__name__)
 
 _FINISH_SESSION_READY = msg("tui.agent_load.finish.session_ready", fallback="Session ready: {profile}")
-_SESSION_IN_USE_TITLE = msg("tui.main.session_in_use.title", fallback="Session In Use")
 _SESSION_IN_USE_MESSAGE = msg(
     "tui.main.session_in_use.message",
     fallback="Session Already Open\n\n{message}",
     multiline=True,
 )
-_SESSION_IN_USE_OK = msg("tui.main.session_in_use.ok", fallback="OK")
 _HOSTED_WEB_TOOLS_OK = msg("tui.main.hosted_web_tools.ok", fallback="OK")
 _IMAGE_NOT_ATTACHED = msg("tui.vision_unsupported.title.not_attached", fallback="Image Not Attached")
 
@@ -209,11 +209,14 @@ def _chat_sub_agent(origin: InvocationOrigin) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class _WarningDedupeKey:
-    """Session-scoped identity for one screen-lifetime warning toast."""
+    """Warning identity; membership failures also distinguish each session opening."""
 
     session_id: str | None
     code: str
     message: str
+    session_generation: int = 0
+    request_id: str = ""
+    reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,6 +250,8 @@ class BackendEventCallbacks:
     refresh_notification_settings: Callable[[], None]
     refresh_trajectory_verify_commands: Callable[[], None]
     settings_reloaded: Callable[[], None]
+    approval_default_saved: Callable[[str], None]
+    save_approval_default: Callable[[str], Awaitable[None]]
     follow_manual_reload: Callable[[], None] = lambda: None
     accept_approval_update: Callable[[ApprovalModeUpdated], bool] = lambda _event: True
     route_session_error: Callable[[Error], bool] = lambda _event: False
@@ -254,6 +259,7 @@ class BackendEventCallbacks:
 
     refresh_diff_preview: Callable[[bool], None] = lambda _reread: None
     refresh_rollback_targets: Callable[[], object] = lambda: None
+    reset_rollback_request: Callable[[], None] = lambda: None
 
 
 def _usage_source_debug_suffix(source_id: str, *, main_source_id: str) -> str:
@@ -384,9 +390,9 @@ class BackendEventHandler:
     def _render_display_with_hint(self, message: MessageRef, hint: MessageRef | None) -> str:
         """Render an error's display message and its hint in the current locale, joined as that locale joins them."""
         rendered = self._render_display(message)
-        if hint is None:
-            return rendered
-        return self._render_display(DISPLAY_WITH_HINT.bind(message=rendered, hint=self._render_display(hint)))
+        return with_display_hint(
+            rendered, self._render_display(hint) if hint is not None else None, render=self._render_display
+        )
 
     def _gateway(self) -> UiGateway:
         """Return the Textual dialog gateway."""
@@ -439,6 +445,9 @@ class BackendEventHandler:
         return self._state.run.agent_loading
 
     def set_agent_loading(self, loading: bool) -> None:
+        if not loading and self._state.session.load_owner is not None:
+            self._state.session.load_owner = None
+            self.restoring_session = False
         self._state.run.agent_loading = loading
         self._callbacks.set_agent_loading(loading)
 
@@ -857,6 +866,10 @@ class BackendEventHandler:
     # -------------------------------------------------------------- #
 
     async def on_agent_load_started(self, event: AgentLoadStarted) -> None:
+        if self._state.session.load_owner is not None and event.operation != "restore":
+            self.restoring_session = False
+        # The backend now owns the dialog, which it may reuse in place.
+        self._state.session.load_owner = object()
         if event.operation not in _SOFT_AGENT_LOAD_OPERATIONS:
             # Fail-closed for guard/picker reads, but don't repaint the tag
             # yet: that flashes the select label between the old and new
@@ -883,7 +896,8 @@ class BackendEventHandler:
 
     async def on_agent_load_failed(self, event: AgentLoadFailed) -> None:
         s = self
-
+        if event.operation == "new_session" and s.creating_new_session:
+            self._state.session.failed_new_session_id = event.session_id
         label = event.display_name or event.agent_profile
         if label and not (event.operation == "settings_reload" and self._state.runtime.details_confirmed):
             s.profile = label
@@ -910,12 +924,39 @@ class BackendEventHandler:
         """Dismiss the image-compression modal after preparation finishes."""
         await self._image_compression().on_finished(event)
 
+    async def _reset_chat_for_session_change(
+        self, session_id: str | None, *, max_context_tokens: int | None = None
+    ) -> None:
+        ui = self._ui()
+        self.set_has_messages(False)
+        self.last_usage_tokens = 0
+        self.last_total_session_tokens = 0
+        self.chdir_original_cwd = None
+        ui.clear_todos()
+        ui.set_input_retry_mode(False)
+        ui.set_context_usage_state(
+            ContextUsageState.with_window(
+                used_tokens=0, max_context_tokens=max_context_tokens or DEFAULT_MAX_CONTEXT_TOKENS
+            )
+            if max_context_tokens is not None
+            else None
+        )
+        await ui.clear_chat()
+        self.update_toc()
+        with contextlib.suppress(Exception):
+            ui.reset_context_usage(max_context_tokens or 0)
+        if session_id is not None:
+            ui.set_chat_session_id(session_id)
+        ui.reset_session_title_state()
+
     async def on_session_ready(self, event: SessionReady) -> None:
         s = self
         ui = self._ui()
+        session_changed = (event.session_id or "") != s.main_usage_source_id
+        workspace_transition = event.workspace is not None or self._state.workspace.workspace_id is not None
 
-        self._state.workspace.roots = [event.primary_cwd, *event.working_dirs]
-        if (event.session_id or "") != s.main_usage_source_id:
+        session_dirs_changed = self._services.apply_workspace(self._state.workspace, event)
+        if session_changed:
             # The list was the previous session's: its commands ended with it.
             self._state.runtime.background_tasks = None
         s.main_usage_source_id = event.session_id or ""
@@ -946,43 +987,32 @@ class BackendEventHandler:
         )
         ui.set_tool_info(trail)
         # During a restore, _on_session_restored handles the chat panel
-        if s.creating_new_session:
+        # Outside a restore, a different session's chat is stale once another session is ready.
+        if s.creating_new_session or (
+            session_changed and not s.restoring_session and ui.chat_session_id() not in ("", event.session_id)
+        ):
             from chrys.foundation.platform import safe_getcwd
 
             s.creating_new_session = False
-            s.set_has_messages(False)
-            s.last_usage_tokens = 0
-            s.last_total_session_tokens = 0
-            # Post-success reset point: clearing on the SessionNew publish
-            # instead would desync the sidebar if backend startup fails.
-            ui.clear_todos()
-            ui.set_input_retry_mode(False)
-            s.chdir_original_cwd = None
             cwd = event.primary_cwd or safe_getcwd()
+            previous_cwd = s.chdir_current_cwd
             s.chdir_current_cwd = cwd
-            ui.set_context_usage_state(
-                ContextUsageState.with_window(
-                    used_tokens=0,
-                    max_context_tokens=event.max_context_tokens or DEFAULT_MAX_CONTEXT_TOKENS,
-                )
-            )
             ui.set_terminal_title_for_cwd(cwd)
+            if workspace_transition and previous_cwd and previous_cwd != cwd and os.path.isdir(cwd):
+                await ui.change_shell_directory(cwd)
             ui.set_input_paste_cwd(cwd)
-            await ui.clear_chat()
-            s.update_toc()
-            with contextlib.suppress(Exception):
-                ui.reset_context_usage(event.max_context_tokens)
+            await self._reset_chat_for_session_change(event.session_id, max_context_tokens=event.max_context_tokens)
             ui.set_chat_workspace_cwd(cwd)
             ui.update_welcome(profile=s.profile, cwd=cwd)
-            if event.session_id:
-                ui.set_chat_session_id(event.session_id)
-            ui.reset_session_title_state()
             ui.clear_status()
         elif not s.restoring_session:
             from chrys.foundation.platform import safe_getcwd
 
             cwd = event.primary_cwd or safe_getcwd()
+            previous_cwd = s.chdir_current_cwd
             s.chdir_current_cwd = cwd
+            if workspace_transition and session_changed and previous_cwd and previous_cwd != cwd and os.path.isdir(cwd):
+                await ui.change_shell_directory(cwd)
             ui.set_chat_workspace_cwd(cwd)
             ui.set_input_paste_cwd(cwd)
             ui.update_welcome(profile=s.profile, cwd=cwd)
@@ -1024,12 +1054,13 @@ class BackendEventHandler:
 
         # Backend-confirmed workspace roots: record them in the MRU as a
         # detached background task (never inline — publish awaits handlers).
-        schedule_workspace_mru_touches(
-            [event.primary_cwd, *event.working_dirs],
-            max_entries=self._services.workspace_mru_max_entries,
-            session_id=event.session_id or "",
-            used_at=event.timestamp,
-        )
+        if not workspace_transition or session_changed or session_dirs_changed:
+            schedule_workspace_mru_touches(
+                [event.primary_cwd, *event.working_dirs],
+                max_entries=self._services.workspace_mru_max_entries,
+                session_id=event.session_id or "",
+                used_at=event.timestamp,
+            )
         self._callbacks.refresh_diff_preview(True)
         s.debug("SessionReady", f"{event.agent_profile} [{session_short_id(event.session_id or '')}]")
         if not s.restoring_session:
@@ -1097,6 +1128,8 @@ class BackendEventHandler:
             )
         elif event.is_retry:
             self._ui().apply_retry_started(event.note_message_id, event.opening_item_id)
+            if self.agent_running:
+                await self._ui().clear_settled_status()
         else:
             self._ui().apply_turn_started(event.turn_number, opening_item_id=event.opening_item_id)
 
@@ -1721,13 +1754,19 @@ class BackendEventHandler:
 
     async def on_approval_mode_updated(self, event: ApprovalModeUpdated) -> None:
         """Sync the header badge + local cache from the backend's mode."""
-        if not self._callbacks.accept_approval_update(event):
-            return
-        s = self
+        if event.saved_as_default:
+            self._callbacks.approval_default_saved(event.mode)
         try:
             mode = ApprovalMode(event.mode)
         except ValueError:
             return
+        if self._callbacks.accept_approval_update(event):
+            self._show_approval_mode(mode)
+        if event.save_in_frontend:
+            await self._callbacks.save_approval_default(mode.value)
+
+    def _show_approval_mode(self, mode: ApprovalMode) -> None:
+        s = self
         changed = s.approval_mode != mode
         s.approval_mode = mode
         self._ui().set_header_approval_mode(mode)
@@ -1998,24 +2037,44 @@ class BackendEventHandler:
             session_id=None if event.code == "hosted_web_tools_preferred" else event.session_id,
             code=event.code,
             message=event.message,
+            request_id=event.request_id if event.code == "workspace_membership_write_failed" else "",
+            reason=event.reason if event.code == "workspace_membership_write_failed" else "",
+            session_generation=(
+                self._services.session_generation() if event.code == "workspace_membership_write_failed" else 0
+            ),
         )
         # Each rejected user action needs feedback, even when the reason is
         # unchanged. Only background warnings share the screen-lifetime cache.
-        if key in self._seen_warnings and not submit_rejected:
+        # The registry reader owns once-per-open dedupe: restoring the same
+        # session id starts another cycle that this screen must still show.
+        if (
+            key in self._seen_warnings
+            and not submit_rejected
+            and event.code
+            not in {
+                "workspace_registry_unreadable",
+                "workspace_inherited_missing",
+                WORKSPACE_REFERENCE_MISSING,
+            }
+        ):
             return
         self._seen_warnings.add(key)
         if event.code == MIGRATION_NOTICE:
             message = event.message if event.display_message is None else self._render_display(event.display_message)
             await self._ui().add_system(message)
             return
-        # A capability handover is worth one modal per configuration, not a toast the
-        # user can miss; the dedupe key already scopes it to the producing fingerprint.
-        if event.code == "hosted_web_tools_preferred":
+        # A capability handover and a membership write failure need explicit
+        # acknowledgement; the key scopes them to their configuration or session.
+        if event.code in {"hosted_web_tools_preferred", "workspace_membership_write_failed"}:
             from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
 
             dialog = ConfirmDialog(
                 title=_WARNING_TITLE.bind(),
-                message=event.display_message or event.message,
+                message=(
+                    self._render_display_with_hint(event.display_message, event.display_hint)
+                    if event.display_message is not None and event.display_hint is not None
+                    else event.display_message or event.message
+                ),
                 confirm_label=_HOSTED_WEB_TOOLS_OK.bind(),
                 cancel_label=None,
                 confirm_variant="warning",
@@ -2085,16 +2144,40 @@ class BackendEventHandler:
             if event.display_message is None
             else self._render_display_with_hint(event.display_message, event.display_hint)
         )
+        if event.code == "session_new_failed":
+            shown_session = self._state.session.failed_new_session_id
+            self._state.session.failed_new_session_id = None
+            s.creating_new_session = False
+            if shown_session is not None and shown_session == event.session_id:
+                return
+            if s.agent_loading:
+                self.cancel_agent_load()
+            s.notify(display_full, title=_WARNING_TITLE.bind(), severity="warning", timeout=8)
+            return
+        if not s.in_pending_submit_publish and (
+            event.code
+            in {
+                "workspace_leave_confirmation_required",
+                "workspace_selection_failed",
+                "workspace_primary_missing",
+            }
+            or (event.code == "workspace_change_failed" and self._state.workspace.workspace_id is not None)
+        ):
+            if s.agent_loading:
+                self.cancel_agent_load()
+            s.notify(display_full, title=_WARNING_TITLE.bind(), severity="warning", timeout=8)
+            s.debug("Error", f"[{event.code}] {full_msg[:60]}")
+            return
         if event.code == "session_in_use":
             if s.agent_loading:
                 self.cancel_agent_load()
             s.set_agent_running(False)
-            from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
+            from chrys.app.tui.screens.dialogs.confirm import SESSION_IN_USE_OK, SESSION_IN_USE_TITLE, ConfirmDialog
 
             dialog = ConfirmDialog(
-                title=_SESSION_IN_USE_TITLE.bind(),
+                title=SESSION_IN_USE_TITLE.bind(),
                 message=_SESSION_IN_USE_MESSAGE.bind(message=DisplayBlock(display_full)),
-                confirm_label=_SESSION_IN_USE_OK.bind(),
+                confirm_label=SESSION_IN_USE_OK.bind(),
                 cancel_label=None,
                 confirm_variant="warning",
                 locale_controller=self._locale_controller,
@@ -2129,8 +2212,6 @@ class BackendEventHandler:
         # words as evidence; other producers' display is their message in
         # the current locale, so it stands alone.
         with_raw = event.code == "executor_error" and event.display_message is not None and bool(raw_msg)
-        if s.agent_loading:
-            self._agent_load().fail(f"{display_full}\n{raw_msg}" if with_raw else display_full)
         terminal_request = GcAbsorbRequested(GcAbsorbReason.TURN_TERMINAL, terminal_boundary=True) if was_live else None
         # Build a short version for the status bar (strip JSON payload); its
         # one line has no room for the hint.
@@ -2143,10 +2224,33 @@ class BackendEventHandler:
             chat_msg = f"{display_full}\n{self._extract_error_detail(raw_msg)}"
         else:
             chat_msg = self._extract_error_detail(display_full)
+        provider = self._services.engine_provider
+        restore_closed_session = (
+            event.code in {"session_restore_failed", "workspace_membership_saved_open_failed"}
+            and provider is not None
+            and provider().session_id is None
+        )
         terminal_owned = not was_live
         try:
+            if restore_closed_session:
+                self._callbacks.reset_rollback_request()
+                self._state.session.load_owner = None
+                self._state.session.failed_new_session_id = None
+                s.creating_new_session = False
+                s.main_usage_source_id = ""
+                self._state.runtime.background_tasks = None
+                self._show_background_tasks()
+                self._state.runtime.hook_snapshots.clear()
+                self.refresh_hook_indicator()
+                ui.set_input_clipboard_dir(None)
+                await self._reset_chat_for_session_change("")
+            if s.agent_loading:
+                self._agent_load().fail(f"{display_full}\n{raw_msg}" if with_raw else display_full)
             ui.flash_status(STATUS_ERROR.bind(message=short_msg), error=True)
-            await ui.add_error(chat_msg)
+            if restore_closed_session:
+                await ui.add_error(chat_msg, action_label=None)
+            else:
+                await ui.add_error(chat_msg)
         finally:
             if not was_live or (self._state.run.generation == terminal_generation and s.agent_running):
                 if was_live:
@@ -2159,7 +2263,8 @@ class BackendEventHandler:
             return
         if terminal_request is not None:
             self._callbacks.post_gc_message(terminal_request)
-        ui.set_input_retry(INPUT_RETRY.bind())
+        if not restore_closed_session:
+            ui.set_input_retry(INPUT_RETRY.bind())
         if was_live and event.code not in _NON_TURN_NOTIFICATION_ERROR_CODES:
             self._notify(NotificationEvent.TURN_ERROR)
         s.debug("Error", f"[{event.code}] {full_msg[:60]}")

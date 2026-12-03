@@ -306,6 +306,56 @@ async def test_only_currently_visible_successful_read_results_ground_a_lesson(tm
 
 
 @pytest.mark.parametrize(
+    ("quote", "explicit"),
+    [
+        ("File: AGENTS.md (2 lines, 120 chars)", False),
+        ("120 chars", True),
+        ("Use repository-local checks. Run Ruff after editing Python.", False),
+        ("Use repository-local checks. Run Ruff after editing Python.", True),
+    ],
+)
+async def test_read_evidence_is_the_excerpt_and_unrequested_lessons_stay_local(
+    tmp_path: Path, quote: str, explicit: bool
+) -> None:
+    runtime, store = _runtime(tmp_path)
+    store.configure("auto", True)
+    prompt = "Review this configuration and remember the method." if explicit else "Review this configuration."
+    preview = "File: AGENTS.md (2 lines, 120 chars)\n3|Use repository-local checks.\n4|Run Ruff after editing Python.\n"
+    runtime.observe(
+        [
+            Message("user", [prompt]),
+            Message(
+                "assistant",
+                [
+                    Content.from_function_call(
+                        "read", "read_file", additional_properties={TOOL_CALL_KIND_METADATA_KEY: KIND_FILESYSTEM_READ}
+                    )
+                ],
+            ),
+            Message("tool", [Content.from_function_result("read", result=preview)]),
+        ]
+    )
+    result = await runtime.propose_memory(
+        title="Repository checks",
+        content="Use the repository's own Ruff settings after editing Python.",
+        when_to_use="When editing Python in a repository that documents a Ruff gate.",
+        source_quote=quote,
+        project_only=False,
+        save_now=explicit,
+        intent_quote="remember the method" if explicit else "",
+        application="Run the documented Ruff command and check that it reports no issues.",
+    )
+    if quote.startswith("File:") or quote == "120 chars":
+        assert result.startswith("Error:") and "source quote" in result
+        assert store.load().entries == ()
+    else:
+        (entry,) = store.load().entries
+        assert entry.source.role == "tool" and entry.source.quote == quote
+        assert bool(entry.draft.workspace) is not explicit
+        assert entry.state == ("active" if explicit else "candidate")
+
+
+@pytest.mark.parametrize(
     "prompt", ["更新这条记忆\uff1a缓存问题先查版本。", "Please update this memory: check cache versions first."]
 )
 async def test_update_without_target_does_not_silently_append(tmp_path: Path, prompt: str) -> None:

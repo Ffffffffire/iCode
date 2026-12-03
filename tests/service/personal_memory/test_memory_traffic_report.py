@@ -47,6 +47,28 @@ async def test_what_the_adapter_writes_is_what_the_report_reads() -> None:
     assert render(report).splitlines()[1].startswith("writes: 0 committed")
 
 
+def test_the_report_keeps_pending_active_and_legacy_writes_distinct() -> None:
+    def write(**payload: str) -> dict:
+        return {"event_type": EventType.MEMORY_SAVE_COMMITTED, "payload": payload}
+
+    report = summarize(
+        [
+            [
+                write(outcome="new"),
+                write(outcome="new", state="candidate", authorization="capture"),
+                write(outcome="new", state="candidate", authorization="summary"),
+                write(outcome="new", state="active", authorization="request"),
+                write(outcome="unchanged", state="active", authorization="request"),
+            ]
+        ]
+    )
+    assert report.committed == 5
+    assert report.write_states == {"unknown": 1, "candidate": 2, "active": 2}
+    assert report.write_channels == {"unknown": 1, "capture": 1, "summary": 1, "request": 2}
+    assert report.propose_attempts == 4
+    assert "candidate=2" in render(report)
+
+
 @pytest.mark.asyncio
 async def test_the_report_counts_a_committed_save_and_its_recall(tmp_path: Path) -> None:
     directory = tmp_path / SESSION_ID

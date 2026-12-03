@@ -28,6 +28,7 @@ class RequestRole(StrEnum):
     CONTEXT_RECALL = "context_recall"
     SESSION_TITLE = "session_title"
     SIDE_QUESTION = "side_question"
+    MEMORY_DREAMING = "memory_dreaming"
     RSI_OPTIMIZER = "rsi_optimizer"
     MODEL_TEST = "model_test"
 

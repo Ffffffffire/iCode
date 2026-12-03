@@ -246,7 +246,7 @@ async def test_actual_engine_recalls_scoped_memory_then_withdraws_when_off(
     first = "\n".join(message.text or "" for message in client.call_history[0][0])
     assert "Check persisted artifact versions" in first
     assert '"when_to_use": "report cache remains stale"' in first
-    assert '"source"' in first
+    assert '"source"' not in first
     await bus.publish(PersonalMemoryCommand(action="settings", mode="off", capture=False, session_id=engine.session_id))
     await bus.publish(UserMessage(text="What about the report cache now?"))
     await await_run_task_chain(engine, turn_state=engine.turns.turn_state)
@@ -447,7 +447,7 @@ async def test_profile_lesson_keeps_the_rule_and_check_in_a_new_session(
     latest = "\n".join(message.text or "" for message in client.call_history[-1][0])
     (delivered,) = [json.loads(line) for line in latest.splitlines() if line.startswith(f'{{"id": "{entry.id}"')]
     assert delivered["memory"] == entry.draft.content
-    assert delivered["source"]["quote"] == source_quote
+    assert "source" not in delivered
     assert request not in latest
 
 

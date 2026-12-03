@@ -20,6 +20,37 @@ class MemoryRelation:
     revision: int
     kind: Literal["supports", "exception", "derived_from", "merged_from"]
     reason: str
+    requires_current: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeSectionRef:
+    document_id: str
+    revision: int
+    section_id: str
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgePageDraft:
+    markdown: str
+    section_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryFileSource:
+    path: str
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeChange:
+    """A reviewable change to one existing memory, pinned to the observations used."""
+
+    action: Literal["revise", "link", "repair", "retire"]
+    reason: str
+    checked: tuple[tuple[str, int], ...]
+    observed_file: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +73,8 @@ class MemoryDraft:
     follow_up: MemoryFollowUp | None = None
     relations: tuple[MemoryRelation, ...] = ()
     aliases: tuple[str, ...] = ()
+    knowledge_ref: KnowledgeSectionRef | None = None
+    file_source: MemoryFileSource | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +107,10 @@ class PersonalMemory:
     replaces_revision: int = 0
     retired_by: MemorySource | None = None
     review_reason: str = ""
+    knowledge_draft: KnowledgePageDraft | None = None
+    rejected_revisions: tuple[int, ...] = ()
+    dream_sources: tuple[MemorySource, ...] = ()
+    change: KnowledgeChange | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +122,10 @@ class MemoryMatch:
     layer: Literal["L0", "L1", "L2", "L3"] = "L1"
     context_key: str = ""
     delivered: bool = True
+    via_memory_id: str = ""
+    section_id: str = ""
+    section_delivered: bool = False
+    section_content: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +160,7 @@ class MemoryActivity:
     source: MemorySource | None = None
     removed_ids: tuple[str, ...] = ()
     memory_source: MemorySource | None = None
+    context_key: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +189,16 @@ class MemoryReviewNotice:
 
 
 @dataclass(frozen=True, slots=True)
+class DreamProgress:
+    phase: Literal["idle", "scanning", "complete", "retry", "busy", "paused", "partial"] = "idle"
+    total: int = 0
+    completed: int = 0
+    batches: int = 0
+    proposed: int = 0
+    errors: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class MemorySnapshot:
     mode: MemoryMode = "auto"
     capture: bool = False
@@ -160,3 +212,4 @@ class MemorySnapshot:
     uses: tuple[MemoryUse, ...] = ()
     review_notice: MemoryReviewNotice | None = None
     last_review_at: str = ""
+    dreaming: bool = False

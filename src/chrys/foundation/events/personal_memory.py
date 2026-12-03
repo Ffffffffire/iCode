@@ -9,6 +9,7 @@ from typing import Literal
 
 from chrys.foundation.events.types import Event
 from chrys.foundation.models.personal_memory import (
+    DreamProgress,
     MemoryActivity,
     MemoryDraft,
     MemoryFeedback,
@@ -58,6 +59,8 @@ class PersonalMemoryTrace(Event):
     entries: int = 0
     characters: int = 0
     outcome: str = ""
+    state: MemoryState | Literal[""] = ""
+    authorization: str = ""
     turn_id: str = ""
     opening_item_id: str = ""
 
@@ -71,12 +74,15 @@ class PersonalMemoryCommand(Event):
         "forget",
         "settings",
         "notifications",
+        "dreaming",
+        "dream_now",
         "feedback",
         "follow_up",
         "history",
         "batch_state",
         "batch_forget",
         "revisions",
+        "knowledge",
         "dismiss_review",
         "consent_list",
         "consent_confirm",
@@ -90,6 +96,7 @@ class PersonalMemoryCommand(Event):
     capture: bool = False
     auto_save: bool | None = None
     buddy_notifications: bool = False
+    dreaming: bool = False
     outcome: MemoryFeedback = "not_applicable"
     turn_id: str = ""
     follow_up: MemoryFollowUp | None = None
@@ -102,6 +109,7 @@ class PersonalMemoryCommand(Event):
 
 @dataclass(kw_only=True)
 class PersonalMemoryChanged(Event):
+    dream_progress: DreamProgress | None = None
     request_id: str = ""
     snapshot: MemorySnapshot | None = None
     error: str = ""
@@ -112,6 +120,7 @@ class PersonalMemoryChanged(Event):
     used_bytes: int = 0
     history: tuple[MemoryActivity, ...] | None = None
     revisions: tuple[MemoryRevision, ...] | None = None
+    knowledge_markdown: str | None = None
     consents: tuple[PendingConsent, ...] | None = None
     review_workspace: str = ""
     consent_generation: int = 0

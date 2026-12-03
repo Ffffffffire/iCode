@@ -132,6 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  agent       List available agent profiles\n"
             "  model       List available model profiles\n"
             "  approval    List, revoke or clear remembered approvals\n"
+            "  memory      Review saved iCode chats and personal knowledge in the background\n"
             "  hook        List hooks and check hook configuration files\n"
             "  workflow    List, validate and run workflows headlessly\n"
             "  workspace   List, create, edit or delete workspaces\n"
@@ -210,6 +211,10 @@ def main() -> int:
         from chrys.app.cli.approvals import main as approvals_main
 
         return approvals_main(argv[1:])
+    if argv and argv[0] == "memory":
+        from chrys.app.cli.memory import main as memory_main
+
+        return memory_main(argv[1:])
     if argv and argv[0] == "hook":
         from chrys.app.cli.hooks import main as hooks_main
 

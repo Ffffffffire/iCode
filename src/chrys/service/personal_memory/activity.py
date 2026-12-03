@@ -18,7 +18,13 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from chrys.foundation.models.personal_memory import MemoryActivity, MemoryDraft, MemorySnapshot, MemorySource
+from chrys.foundation.models.personal_memory import (
+    KnowledgeSectionRef,
+    MemoryActivity,
+    MemoryDraft,
+    MemorySnapshot,
+    MemorySource,
+)
 from chrys.foundation.platform.files import (
     fsync_directory,
     replace_with_retry,
@@ -27,6 +33,8 @@ from chrys.foundation.platform.files import (
     secure_open_owner_only_binary,
     secure_unlink_owner_verified,
 )
+
+from . import knowledge
 
 RECENT_ACTIVITY = 128
 _TAIL_BYTES = 65536
@@ -126,6 +134,7 @@ def record(
     removed_ids: tuple[str, ...] = (),
     occurred_at: str = "",
     memory_source: MemorySource | None = None,
+    context_key: str = "",
 ) -> MemorySnapshot:
     event = MemoryActivity(
         state.activity_sequence + 1,
@@ -141,6 +150,7 @@ def record(
         source,
         removed_ids,
         memory_source,
+        context_key,
     )
     return replace(state, activity=(*state.activity, event)[-RECENT_ACTIVITY:], activity_sequence=event.sequence)
 
@@ -198,8 +208,19 @@ def _purge(path: Path, removed: set[str]) -> None:
         fd = secure_open_owner_only(temporary, write=True, create=True)
         with os.fdopen(fd, "wb") as target, secure_open_owner_only_binary(path) as source:
             for line in source:
-                if line.strip() and not _mentions(json.loads(line), removed):
+                if not line.strip():
+                    continue
+                event = json.loads(line)
+                if not _mentions(event, removed):
                     target.write(line)
+                    continue
+                # A revised method may survive without the author's old case.
+                # Drop only the page versions that used the forgotten source.
+                ref = (event.get("draft") or {}).get("knowledge_ref")
+                if ref and event["memory_id"] not in removed:
+                    if ref["document_id"] != event["memory_id"]:
+                        raise ValueError("A knowledge page must belong to its method.")
+                    knowledge.remove_version(path.with_suffix(""), KnowledgeSectionRef(**ref))
             target.flush()
             os.fsync(target.fileno())
         replace_with_retry(temporary, path)
@@ -209,7 +230,10 @@ def _purge(path: Path, removed: set[str]) -> None:
 
 
 def _encode(event: MemoryActivity) -> bytes:
-    payload = (json.dumps(asdict(event), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    payload = (
+        json.dumps(asdict(event, dict_factory=knowledge.catalog_fields), ensure_ascii=False, separators=(",", ":"))
+        + "\n"
+    ).encode("utf-8")
     if len(payload) > _TAIL_BYTES // 2:
         raise ValueError("Memory activity record exceeds its limit.")
     return payload
@@ -250,6 +274,8 @@ def synchronize(path: Path, state: MemorySnapshot) -> None:
             raise ValueError("Memory activity journal has a gap; restore it before writing.")
     removed = {mid for event in pending for mid in event.removed_ids}
     if removed:
+        # The activity file is the catalog's .activity.jsonl sibling.
+        knowledge.forget(path.with_suffix(""), removed)
         _purge(path, removed)
     if not pending:
         return

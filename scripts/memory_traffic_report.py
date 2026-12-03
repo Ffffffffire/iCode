@@ -49,10 +49,13 @@ class TrafficReport:
     consent_asked: int = 0
     consent_commits: int = 0
     unchanged: int = 0
+    write_states: dict[str, int] = field(default_factory=dict)
+    write_channels: dict[str, int] = field(default_factory=dict)
 
     @property
     def propose_attempts(self) -> int:
-        return self.committed - self.consent_commits + self.rejected + self.consent_asked
+        independent_writes = self.write_channels.get("summary", 0) + self.write_channels.get("manual", 0)
+        return self.committed - self.consent_commits - independent_writes + self.rejected + self.consent_asked
 
     @property
     def failure_rate(self) -> float:
@@ -78,6 +81,9 @@ def summarize(sessions: Iterable[Iterable[Mapping[str, Any]]]) -> TrafficReport:
             payload = event.get("payload") or {}
             if event_type == "memory.save.committed":
                 report.committed += 1
+                for counts, key in ((report.write_states, "state"), (report.write_channels, "authorization")):
+                    label = str(payload.get(key) or "unknown")
+                    counts[label] = counts.get(label, 0) + 1
                 if payload.get("outcome") == "unchanged":
                     report.unchanged += 1
                 elif payload.get("outcome") == "consent":
@@ -141,6 +147,9 @@ def render(report: TrafficReport) -> str:
             f"   rejected / {report.propose_attempts} proposal decisions: {report.failure_rate:.1%}"
         ),
     ]
+    for label, counts in (("stored states", report.write_states), ("write channels", report.write_channels)):
+        if counts:
+            lines.append(label + ": " + ", ".join(f"{key}={count}" for key, count in sorted(counts.items())))
     if report.rejections:
         lines.append("rejection codes:")
         for code, count in sorted(report.rejections.items(), key=lambda item: (-item[1], item[0])):

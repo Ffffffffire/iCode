@@ -4,13 +4,14 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from chrys.foundation.models.personal_memory import MemoryDraft, MemorySource
-from chrys.service.personal_memory.store import PersonalMemoryStore
+from chrys.service.personal_memory.store import PersonalMemoryStore, render_recall
 
 
 @pytest.fixture
@@ -39,9 +40,71 @@ def test_generic_words_do_not_recall_a_slide_preference(slide_memory) -> None:
     assert store.recall("记忆系统如何追踪效果? 用户是否给予肯定?", "") == ()
 
 
+def test_named_method_sends_just_that_section_and_keeps_the_full_lookup(tmp_path: Path) -> None:
+    store = PersonalMemoryStore(tmp_path / "memory.json")
+    entry = store.save(
+        MemoryDraft(
+            "工作模式提示词库",
+            "按需点名的工作模式\uff1a\u2460第一性原理\uff1a找最本质的原因\uff1b\u2461二阶影响\uff1a推演下游成本。",
+            "点名其中一个模式时适用\uff1b也可用于任务复盘。",
+            kind="preference",
+            aliases=("第一性原理", "二阶影响"),
+        ),
+        MemorySource(),
+    )
+    assert store.recall("做个任务复盘", "") == ()
+    assert store.recall("不要用第一性原理", "") == ()
+    ((item, match),) = store.recall("从第一性原理推导这个结论", "")
+    assert item.id == entry.id
+    advice = json.loads(render_recall(item, match))["memory"]
+    assert "找最本质的原因" in advice and "推演下游成本" not in advice
+
+    ((item, match),) = store.recall(entry.id, "", automatic=False)
+    assert json.loads(render_recall(item, match))["memory"] == entry.draft.content
+
+
 def test_generic_creation_verbs_are_not_an_application_context(slide_memory) -> None:
     store, _ = slide_memory
     assert store.recall("帮我制作数据库连接池", "") == ()
+
+
+def test_an_exact_acknowledgement_has_no_memory_decision(tmp_path: Path) -> None:
+    store = PersonalMemoryStore(tmp_path / "memory.json")
+    entry = store.save(MemoryDraft("工具调用", "先核对审批。", "修改工具调用策略时"), MemorySource())
+    assert store.recall("只回复 OK\uff0c不要调用任何工具。", "") == ()
+    assert [item.id for item, _ in store.recall("调整工具调用策略", "")] == [entry.id]
+
+
+def test_tool_parameters_do_not_mean_the_task_is_authoring_an_agent_profile(tmp_path: Path) -> None:
+    store = PersonalMemoryStore(tmp_path / "memory.json")
+    agent = store.save(
+        MemoryDraft(
+            "Agent Profile 设计骨架",
+            "在 Workflow 节点中核对 tools、instructions 与审批。",
+            "创建或修改 iCode Agent Profile、Workflow 节点 Agent 的工具与 Skill 配置时。",
+            topics=("agent-profile", "icode"),
+            aliases=("写 Agent 提示词",),
+        ),
+        MemorySource(),
+    )
+    docs = store.save(
+        MemoryDraft("技术文档", "用源码例子讲清行为。", "编写代码知识文档时", kind="preference"), MemorySource()
+    )
+
+    query = "从仓库抽取代码知识文档。\nprofile\uff1ageneric\n调用 Skill\uff0c读取 workflows 文件\uff0c只写输出。"
+    assert [item.id for item, _ in store.recall(query, "")] == [docs.id]
+    assert [item.id for item, _ in store.recall("为 iCode 创建一个 Agent Profile", "")] == [agent.id]
+    assert [item.id for item, _ in store.recall("写 Agent 提示词", "")] == [agent.id]
+
+
+def test_common_script_paths_do_not_apply_a_language_lesson(tmp_path: Path) -> None:
+    store = PersonalMemoryStore(tmp_path / "memory.json")
+    entry = store.save(
+        MemoryDraft("Unfamiliar stack", "Start with use and examples.", "When explaining JavaScript or TypeScript"),
+        MemorySource(),
+    )
+    assert store.recall("Read the scripts directory and write a code overview.", "") == ()
+    assert [item.id for item, _ in store.recall("Explain TypeScript", "")] == [entry.id]
 
 
 def test_english_function_words_do_not_select_an_unrelated_memory(tmp_path: Path) -> None:

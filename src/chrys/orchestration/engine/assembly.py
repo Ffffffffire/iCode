@@ -273,6 +273,6 @@ def assemble_agent_engine(
         hook_runs=hook_runs,
         hook_confirmations=hook_confirmations,
         side_questions=side_questions,
-        personal_memory=PersonalMemoryController(bus),
+        personal_memory=PersonalMemoryController(bus, sessions=state_store if surface == "tui" else None),
     )
     return engine

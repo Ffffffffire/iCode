@@ -25,9 +25,9 @@ def test_one_edit_does_not_retokenize_the_unchanged_library(monkeypatch: pytest.
     tokenized: list[str] = []
     original = retrieval._tokens
 
-    def observed(text: str):
+    def observed(text: str, *, index_components: bool = False):
         tokenized.append(text)
-        return original(text)
+        return original(text, index_components=index_components)
 
     monkeypatch.setattr(retrieval, "_tokens", observed)
     revised = replace(entries[0], revision=2, draft=replace(entries[0].draft, content="Use the updated cache key"))

@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, cast
 
+from rich.markdown import Markdown
 from rich.style import Style
 from rich.text import Text
 from textual import on, work
@@ -23,13 +24,14 @@ from chrys.app.tui.binding_display import CLOSE_BINDING, DELETE_BINDING, localiz
 from chrys.app.tui.i18n import render_str
 from chrys.app.tui.personal_memory_messages import RECALL_TIP
 from chrys.app.tui.screens.dialogs.base import BaseDialog
-from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
+from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog, NoticeDialog
 from chrys.app.tui.widgets import EnhancedInput, HatchedEmptyState
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.personal_memory import PersonalMemoryChanged, PersonalMemoryCommand
 from chrys.foundation.i18n import MessageDef, MessageRef
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_block, sanitize_legacy_scalar
 from chrys.foundation.models.personal_memory import (
+    DreamProgress,
     MemoryActivity,
     MemoryDraft,
     MemoryMode,
@@ -48,10 +50,32 @@ from .presentation import format_memory_time
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from textual._path import CSSPathType
     from textual.app import ComposeResult
     from textual.timer import Timer
 
     from chrys.app.tui.i18n import LocaleController
+
+
+class _KnowledgePreview(NoticeDialog):
+    """Show the exact page attached to the selected proposal or method."""
+
+    CSS_PATH: ClassVar[CSSPathType | None] = ["../dialogs/confirm.tcss", "../dialogs/notice.tcss"]
+
+    def __init__(self, title: str, markdown: str, *, locale_controller: LocaleController | None) -> None:
+        self._markdown = sanitize_legacy_block(markdown)
+        super().__init__(
+            title=title,
+            message="",
+            confirm_label=m.CLOSE.bind(),
+            cancel_label=None,
+            locale_controller=locale_controller,
+            message_align="left",
+        )
+
+    def compose_message(self) -> ComposeResult:
+        with VerticalScroll(id="notice-scroll", classes="confirm-scroll"):
+            yield Static(Markdown(self._markdown, hyperlinks=False), id="memory-knowledge-preview", markup=False)
 
 
 class _MemoryUpdate(Message):
@@ -62,6 +86,7 @@ class _MemoryUpdate(Message):
 
 # The former review-required view is the same queue under its new name.
 _VIEW_ALIASES = {"stale": "organize"}
+_CHANGE_LABELS = {"revise": m.APPLY_METHOD, "link": m.APPLY_LINK, "repair": m.APPLY_REPAIR, "retire": m.APPLY_RETIRE}
 
 _REASON_LABELS = {
     OrganizeReason.DUPLICATE: m.ORGANIZE_REASON_DUPLICATE,
@@ -125,6 +150,7 @@ class PersonalMemoryScreen(BaseDialog[None]):
         self._initial_view = _normalize_view(initial_view)
         self._continue_follow_up = continue_follow_up
         self.snapshot = MemorySnapshot()
+        self._dream_progress = DreamProgress()
         self._selected_id = memory_id
         self._organize_queue = OrganizeQueue(self.snapshot)
         self._organize: dict[str, OrganizeItem] = {}
@@ -185,6 +211,7 @@ class PersonalMemoryScreen(BaseDialog[None]):
                     yield Static("", id="memory-usage", markup=False)
                     yield HatchedEmptyState(self._text(m.EMPTY), id="memory-empty")
                     yield Static("", id="memory-content", classes="memory-card", markup=False)
+                    yield Button(Text(self._text(m.KNOWLEDGE_PAGE)), id="memory-knowledge")
                     yield Static("", id="memory-replacement", markup=False)
                     yield Static("", id="memory-organize-reasons", classes="memory-card", markup=False)
                     for section in ("when", "reconsider"):
@@ -238,6 +265,22 @@ class PersonalMemoryScreen(BaseDialog[None]):
                     tooltip=self._text(m.CAPTURE_TIP),
                     disabled=True,
                 )
+            with HorizontalGroup(id="memory-dream-controls"):
+                yield Select(
+                    [(self._text(m.DREAM_OFF), False), (self._text(m.DREAM_ON), True)],
+                    value=False,
+                    allow_blank=False,
+                    id="memory-dreaming",
+                    tooltip=self._text(m.DREAM_TIP),
+                    disabled=True,
+                )
+                yield Button(
+                    Text(self._text(m.DREAM_NOW)),
+                    id="memory-dream-now",
+                    tooltip=self._text(m.DREAM_NOW_TIP),
+                    disabled=True,
+                )
+                yield Static("", id="memory-dream-progress", markup=False)
             yield Static("", id="memory-error", markup=False)
             with HorizontalGroup(id="memory-actions"):
                 for action, label in (
@@ -351,6 +394,16 @@ class PersonalMemoryScreen(BaseDialog[None]):
                     self._revision_rows = tuple(rows[v] for v in sorted(rows, reverse=True))
                     self._revision_more = len(reply.revisions) == 20
                     self._show_detail()
+            if command.action == "knowledge" and reply.knowledge_markdown is not None and self._composed_live:
+                entry = self._selected()
+                if entry and (entry.id, entry.revision) == (command.memory_id, command.revision):
+                    self.app.push_screen(
+                        _KnowledgePreview(
+                            sanitize_legacy_scalar(entry.draft.title),
+                            reply.knowledge_markdown,
+                            locale_controller=self._locale_controller,
+                        )
+                    )
         finally:
             self._reading = False
             if self._composed_live:
@@ -362,9 +415,10 @@ class PersonalMemoryScreen(BaseDialog[None]):
         self.query_one("#memory-latest", Button).disabled = self._reading or not self._loaded
         self.query_one("#memory-activity").loading = self._reading
         self.query_one("#memory-history-more", Button).disabled = self._reading or not self._revision_more
+        self.query_one("#memory-knowledge", Button).disabled = self._reading
 
     async def _send(self, command: PersonalMemoryCommand) -> PersonalMemoryChanged:
-        mutation = command.action not in ("load", "history", "revisions")
+        mutation = command.action not in ("load", "history", "revisions", "knowledge")
         if mutation and self._mutating:
             return PersonalMemoryChanged(error="A memory operation is already in progress.")
         if mutation:
@@ -400,6 +454,11 @@ class PersonalMemoryScreen(BaseDialog[None]):
         if not self._composed_live:
             return
         event = message.event
+        if event.dream_progress is not None:
+            self._dream_progress = event.dream_progress
+            self._show_dream_progress()
+            if event.snapshot is None and not event.request_id and not event.error:
+                return
         self.last_error = event.error
         error_widget = self.query_one("#memory-error", Static)
         error_widget.update(Text("⚠ " + self._text(m.failure_message(event.error_code)) if event.error else ""))
@@ -418,6 +477,7 @@ class PersonalMemoryScreen(BaseDialog[None]):
             with self.prevent(Select.Changed):
                 self.query_one("#memory-mode", Select).value = self.snapshot.mode
                 self.query_one("#memory-capture", Select).value = self._capture_value()
+                self.query_one("#memory-dreaming", Select).value = self.snapshot.dreaming
             self._updating = False
             if (
                 not self._loaded
@@ -430,9 +490,40 @@ class PersonalMemoryScreen(BaseDialog[None]):
             self.query_one("#memory-new", Button).disabled = False
             self.query_one("#memory-mode", Select).disabled = False
             self.query_one("#memory-capture", Select).disabled = False
+            self.query_one("#memory-dreaming", Select).disabled = False
+            self._show_dream_progress()
             self._refresh_list()
             if first_load:
                 self._focus_results()
+
+    def _show_dream_progress(self) -> None:
+        line = self.query_one("#memory-dream-progress", Static)
+        self.query_one("#memory-dream-now", Button).disabled = not self._loaded or self.snapshot.mode == "off"
+        line.display = self.snapshot.dreaming or self._dream_progress.phase != "idle"
+        if line.display:
+            status = self._dream_progress
+            phases = {
+                "idle": m.DREAM_IDLE,
+                "scanning": m.DREAM_SCANNING,
+                "complete": m.DREAM_COMPLETE,
+                "retry": m.DREAM_RETRY,
+                "paused": m.DREAM_PAUSED,
+                "busy": m.DREAM_BUSY,
+                "partial": m.DREAM_LIMIT,
+            }
+            phase = m.DREAM_PAUSED if self.snapshot.mode == "off" else phases[status.phase]
+            label = self._text(phase)
+            if status.total or status.errors:
+                label = self._text(
+                    m.DREAM_PROGRESS.bind(
+                        phase=label,
+                        done=status.completed,
+                        total=status.total,
+                        proposed=status.proposed,
+                        errors=status.errors,
+                    )
+                )
+            line.update(Text(label))
 
     def _refresh_topics(self) -> None:
         topics = sorted({topic for entry in self.snapshot.entries for topic in entry.draft.topics})
@@ -476,7 +567,7 @@ class PersonalMemoryScreen(BaseDialog[None]):
         resolved = self.get_component_rich_style(component)
         return Style(color=resolved.color, bold=resolved.bold, italic=resolved.italic)
 
-    def _row_label(self, entry: PersonalMemory, organize: bool = False) -> Text:
+    def _row_label(self, entry: PersonalMemory, organize: bool = False, *, compare_method: bool = False) -> Text:
         label = Text()
         prefix = "☑ " if entry.id in self._marked else "☐ " if self._marked else "  "
         label.append(prefix, self._foreground_style("memory--marked"))
@@ -491,6 +582,8 @@ class PersonalMemoryScreen(BaseDialog[None]):
         )
         style = self._foreground_style(f"memory--{entry.state}" if entry.state != "active" else "memory--muted")
         label.append("\n  " + self._text(state), style)
+        if entry.change:
+            label.append(" · " + self._text(_CHANGE_LABELS[entry.change.action]), style)
         label.append(
             f" · {sanitize_legacy_scalar(scope)} · v{entry.revision} · {format_memory_time(entry.updated_at, self._text)}",
             self._foreground_style("memory--muted"),
@@ -499,6 +592,16 @@ class PersonalMemoryScreen(BaseDialog[None]):
         if item is not None:
             reasons = " · ".join(self._text(_REASON_LABELS[reason]) for reason in item.reasons)
             label.append("\n  " + reasons, self._foreground_style("memory--warning"))
+        if compare_method:
+            label.append("\n  " + sanitize_legacy_scalar(entry.draft.when_to_use)[:120])
+            if entry.draft.reconsider_when:
+                label.append(
+                    "\n  "
+                    + self._text(m.RECONSIDER)
+                    + " · "
+                    + sanitize_legacy_scalar(entry.draft.reconsider_when)[:120],
+                    self._foreground_style("memory--muted"),
+                )
         return label
 
     def _refresh_list(self) -> None:
@@ -578,7 +681,16 @@ class PersonalMemoryScreen(BaseDialog[None]):
         capacity_widget.update(capacity_text)
         capacity_widget.tooltip = Text(self._text(m.CAPACITY_WARNING)) if warning else None
         options = self.query_one("#memory-list", OptionList)
-        rows = tuple((entry.id, self._row_label(entry, view == "organize")) for entry in entries)
+        methods = {
+            e.id for e in entries if topic and view == "active" and e.state == "active" and e.draft.kind == "lesson"
+        }
+        rows = tuple(
+            (
+                entry.id,
+                self._row_label(entry, view == "organize", compare_method=len(methods) > 1 and entry.id in methods),
+            )
+            for entry in entries
+        )
         if rows != self._list_rows:
             self._list_rows = rows
             with options.prevent(OptionList.OptionHighlighted):
@@ -631,6 +743,7 @@ class PersonalMemoryScreen(BaseDialog[None]):
             "title",
             "meta",
             "content",
+            "knowledge",
             "replacement",
             "organize-reasons",
             "usage",
@@ -657,8 +770,17 @@ class PersonalMemoryScreen(BaseDialog[None]):
         condition_review = entry.id in self._organize_queue.condition_ids
         self.query_one("#memory-accept", Button).display = entry.state != "active" or condition_review
         self._button_label(
-            "accept", m.CONFIRM_CONDITIONS if condition_review else m.RESTORE if entry.state == "archived" else m.ACCEPT
+            "accept",
+            _CHANGE_LABELS[entry.change.action]
+            if entry.change
+            else m.CONFIRM_CONDITIONS
+            if condition_review
+            else m.RESTORE
+            if entry.state == "archived"
+            else m.ACCEPT,
         )
+        if entry.change:
+            self.query_one("#memory-edit").display = False
         self.query_one("#memory-archive", Button).display = entry.state != "archived"
         self._button_label("archive", m.IGNORE if entry.state == "candidate" else m.ARCHIVE)
         self.query_one("#memory-forget", Button).display = entry.state != "candidate"
@@ -673,6 +795,10 @@ class PersonalMemoryScreen(BaseDialog[None]):
             self.query_one("#memory-detail", VerticalScroll).scroll_home(animate=False)
             self._shown_id = entry.id
         draft = entry.draft
+        self.query_one("#memory-knowledge").display = (
+            entry.knowledge_draft is not None or draft.knowledge_ref is not None
+        )
+        self._button_label("knowledge", m.KNOWLEDGE_PREVIEW if entry.knowledge_draft is not None else m.KNOWLEDGE_PAGE)
         follow = draft.follow_up
         self.query_one("#memory-follow-up").display = follow is not None
         self.query_one("#memory-follow-actions").display = (
@@ -779,7 +905,7 @@ class PersonalMemoryScreen(BaseDialog[None]):
             section.update(Text(sanitize_legacy_block(value)))
             section.display = bool(value)
         source = self.query_one("#memory-source", Static)
-        label = {"assistant": m.ASSISTANT_SOURCE, "tool": m.TOOL_SOURCE}.get(
+        label = {"assistant": m.ASSISTANT_SOURCE, "tool": m.TOOL_SOURCE, "memory": m.DREAM_SOURCE}.get(
             entry.source.role, m.USER_SOURCE if entry.source.quote else m.SAVED_BY_USER
         )
         source.update(
@@ -801,6 +927,23 @@ class PersonalMemoryScreen(BaseDialog[None]):
         source.tooltip = Text(
             sanitize_legacy_block("\n".join(filter(None, (entry.source.session_id, entry.source.item_id))))
         )
+        if entry.dream_sources:
+            labels = {
+                "user": m.USER_SOURCE,
+                "assistant": m.ASSISTANT_SOURCE,
+                "tool": m.TOOL_SOURCE,
+                "memory": m.DREAM_SOURCE,
+            }
+            cited = [self._text(m.DREAM_EVIDENCE)]
+            for origin in entry.dream_sources:
+                cited.extend(
+                    (
+                        self._text(labels[origin.role]),
+                        origin.quote,
+                        " · ".join(filter(None, (origin.session_id, origin.item_id))),
+                    )
+                )
+            source.update(Text(sanitize_legacy_block("\n".join(cited))))
         if entry.retired_by is not None:
             source.update(
                 Text(sanitize_legacy_block(entry.source.quote))
@@ -841,6 +984,13 @@ class PersonalMemoryScreen(BaseDialog[None]):
             labels = [self._text(routes[route]) for route in match.routes if route in routes]
             if labels:
                 reason += "\n" + " · ".join(labels)
+            if match.via_memory_id:
+                origin = next((item for item in self.snapshot.entries if item.id == match.via_memory_id), None)
+                reason += "\n" + self._text(
+                    m.RECALL_VIA.bind(title=origin.draft.title if origin else match.via_memory_id)
+                )
+            if match.section_delivered:
+                reason += "\n" + self._text(m.KNOWLEDGE_PROVIDED.bind(section=match.section_id))
             if match.revision != entry.revision:
                 reason += "\n" + self._text(m.STALE.bind(revision=match.revision))
         replacement = ""
@@ -852,6 +1002,14 @@ class PersonalMemoryScreen(BaseDialog[None]):
         if entry.replaces_id:
             target = next((item for item in self.snapshot.entries if item.id == entry.replaces_id), None)
             replacement = self._text(m.REPLACEMENT.bind(title=target.draft.title if target else entry.replaces_id))
+            if entry.change:
+                replacement = f"{self._text(_CHANGE_LABELS[entry.change.action])} · {target.draft.title if target else entry.replaces_id} · v{entry.replaces_revision}\n{entry.change.reason}"
+                if target and target.draft.content != entry.draft.content:
+                    replacement += "\n" + self._text(m.BEFORE_CHANGE.bind(content=target.draft.content))
+        if draft.file_source:
+            replacement = "\n".join(
+                filter(None, (replacement, self._text(m.BOUND_FILE.bind(path=draft.file_source.path))))
+            )
         if not PersonalMemoryStore.evidence_current(entry, self.snapshot.entries):
             replacement = "\n".join(filter(None, (replacement, self._text(m.EVIDENCE_STALE))))
         self.query_one("#memory-replacement", Static).update(Text(sanitize_legacy_block(replacement)))
@@ -910,6 +1068,7 @@ class PersonalMemoryScreen(BaseDialog[None]):
             "forgotten": m.FORGET,
             "follow_up": m.FOLLOW_UPS,
             "provided": m.PROVIDED,
+            "section_provided": m.KNOWLEDGE_PAGE,
             "applied": m.APPLIED,
             "not_applicable": m.NOT_APPLICABLE,
             "helpful": m.HELPFUL,
@@ -938,6 +1097,11 @@ class PersonalMemoryScreen(BaseDialog[None]):
                 f"{format_memory_time(event.occurred_at, self._text)} · {self._text(actor)} · {action}\n{title}"
                 + (f" · v{event.revision}" if event.revision else "")
                 + (f"\n{detail}" if detail else "")
+                + (
+                    f"\n{self._text(m.TOOL_SOURCE)} · {event.source.quote}"
+                    if event.action == "applied" and event.source and event.source.role == "tool"
+                    else ""
+                )
                 + (f"\n{event.draft.content}" if events is not None and event.draft else "")
             )
         return Text(sanitize_legacy_block("\n\n".join(rows) or self._text(m.EMPTY)))
@@ -1047,11 +1211,19 @@ class PersonalMemoryScreen(BaseDialog[None]):
                 )
             )
 
+    @on(Select.Changed, "#memory-dreaming")
+    async def _dream_setting(self, event: Select.Changed) -> None:
+        if self._loaded and not self._updating and type(event.value) is bool and event.value != self.snapshot.dreaming:
+            await self._send(PersonalMemoryCommand(action="dreaming", dreaming=event.value))
+
     @on(Button.Pressed)
     async def _button(self, event: Button.Pressed) -> None:
         if self._mutating or event.button.disabled or not event.button.display:
             return
         action = event.button.id
+        if action == "memory-dream-now":
+            await self._send(PersonalMemoryCommand(action="dream_now"))
+            return
         if action == "memory-organize":
             self._review_together()
             return
@@ -1065,6 +1237,13 @@ class PersonalMemoryScreen(BaseDialog[None]):
                         revision=entry.revision,
                         before_revision=min((r.revision for r in self._revision_rows), default=entry.revision),
                     )
+                )
+            return
+        if action == "memory-knowledge":
+            entry = self._selected()
+            if entry:
+                self._request_read(
+                    PersonalMemoryCommand(action="knowledge", memory_id=entry.id, revision=entry.revision)
                 )
             return
         if (
@@ -1105,13 +1284,30 @@ class PersonalMemoryScreen(BaseDialog[None]):
                     partial(self._forget_batch, references=references),
                 )
             else:
-                await self._batch(
-                    PersonalMemoryCommand(
-                        action="batch_state",
-                        references=references,
-                        state="active" if action == "memory-accept" else "archived",
-                    )
+                command = PersonalMemoryCommand(
+                    action="batch_state",
+                    references=references,
+                    state="active" if action == "memory-accept" else "archived",
                 )
+                retirements = [
+                    e.draft.title
+                    for e in self.snapshot.entries
+                    if e.id in self._marked and e.change and e.change.action == "retire"
+                ]
+                if command.state == "active" and retirements:
+                    self.app.push_screen(
+                        ConfirmDialog(
+                            title=m.APPLY_RETIRE.bind(),
+                            message=m.CONFIRM_RETIRE_BATCH.bind(
+                                titles=", ".join(map(sanitize_legacy_scalar, retirements))
+                            ),
+                            confirm_label=m.APPLY_RETIRE.bind(),
+                            locale_controller=self._locale_controller,
+                        ),
+                        partial(self._confirm_batch, command=command),
+                    )
+                else:
+                    await self._batch(command)
         elif action in ("memory-new", "memory-edit"):
             selected = entry if action == "memory-edit" else None
             self.app.push_screen(
@@ -1319,6 +1515,10 @@ class PersonalMemoryScreen(BaseDialog[None]):
     def _forget_batch(self, confirmed: bool | None, *, references: tuple[tuple[str, int], ...]) -> None:
         if confirmed:
             self.run_worker(self._batch(PersonalMemoryCommand(action="batch_forget", references=references)))
+
+    def _confirm_batch(self, confirmed: bool | None, *, command: PersonalMemoryCommand) -> None:
+        if confirmed:
+            self.run_worker(self._batch(command))
 
     def _forget(self, confirmed: bool | None, entry: PersonalMemory) -> None:
         if confirmed:

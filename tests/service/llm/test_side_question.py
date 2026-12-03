@@ -112,7 +112,7 @@ def test_side_options_drop_output_schemas_at_both_levels(key: str) -> None:
         "extra_body": {key: {"type": "json_schema"}, "enable_search": True},
     }
     profile = ModelProfile(id="side", name="Side", provider="openai", model_id="test", chat_options=json.dumps(payload))
-    options = side_question._options(profile)
+    options = side_question.isolated_model_options(profile)
     assert key not in options
     assert key not in options["extra_body"]
     assert options["temperature"] == 0.25

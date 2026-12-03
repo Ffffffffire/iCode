@@ -275,6 +275,9 @@ class PersonalMemoryEditor(BaseDialog[None]):
                     follow_up=follow,
                     relations=self._draft.relations if self._draft else (),
                     aliases=terms["aliases"],
+                    file_source=self._draft.file_source
+                    if self._draft and kind == "lesson" and self.query_one("#memory-edit-project", Checkbox).value
+                    else None,
                 )
             )
         finally:

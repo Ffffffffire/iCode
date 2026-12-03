@@ -45,7 +45,8 @@ class OrganizeQueue:
         self._entries = state.entries
         groups: dict[tuple[str, str, str], list[PersonalMemory]] = defaultdict(list)
         for entry in self._entries:
-            if entry.state != "archived":
+            # A proposed change deliberately repeats the original fact for review.
+            if entry.state != "archived" and entry.change is None:
                 groups[_group_key(entry)].append(entry)
         duplicates = [tuple(group) for group in groups.values() if len(group) > 1]
         self._duplicates = {entry.id: group for group in duplicates for entry in group}
@@ -67,12 +68,12 @@ class OrganizeQueue:
         by_id = {entry.id: entry for entry in self._entries}
         items = []
         for entry in self._entries:
-            if entry.state == "archived":
+            if entry.state == "archived" or entry.change is not None:
                 continue
             reasons = []
             if entry.id in self._duplicates:
                 reasons.append(OrganizeReason.DUPLICATE)
-            if entry.draft.relations and not PersonalMemoryStore.evidence_current(entry, by_id):
+            if PersonalMemoryStore.sources_changed(entry, by_id):
                 reasons.append(OrganizeReason.SOURCE_CHANGED)
             if entry.id in self.condition_ids:
                 reasons.append(OrganizeReason.REPEATED_SKIPS)

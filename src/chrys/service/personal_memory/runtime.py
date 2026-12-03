@@ -23,13 +23,17 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.personal_memory import PersonalMemoryChanged, PersonalMemoryTrace
 from chrys.foundation.models.personal_memory import (
     FollowUpStatus,
+    KnowledgeChange,
+    KnowledgePageDraft,
     MemoryDraft,
     MemoryFeedback,
+    MemoryFileSource,
     MemoryFollowUp,
     MemoryKind,
     MemoryRelation,
     MemorySnapshot,
     MemorySource,
+    MemoryState,
 )
 from chrys.foundation.models.turns import opens_turn
 from chrys.foundation.tool_kinds import (
@@ -45,7 +49,12 @@ from chrys.foundation.tool_kinds import (
     TOOL_CALL_KIND_METADATA_KEY,
     get_tool_kind,
 )
-from chrys.foundation.tool_result_metadata import TOOL_RESULT_METADATA_KEY, tool_result_metadata_failure_state
+from chrys.foundation.tool_result_metadata import (
+    TOOL_RESULT_METADATA_KEY,
+    shell_exit_code_from_metadata,
+    shell_timed_out_from_metadata,
+    tool_result_metadata_failure_state,
+)
 from chrys.foundation.trajectory.metadata import read_analytics_item_id
 from chrys.kernel import ChatContext, ChatMiddleware, ChatResponse, FunctionTool, Message, ResponseStream
 from chrys.kernel.compaction import EXCLUDED_KEY
@@ -58,15 +67,23 @@ from chrys.service.tools.kinds import KIND_CONTEXT, tool
 from chrys.service.tools.names import PERSONAL_MEMORY_TOOL_NAMES
 from chrys.service.tools.result_metadata import tool_error
 
+from . import knowledge
 from .consent import ConsentQueue
 from .request import FUNCTION_RESULTS, MEMORY_RESULT_VIEW, request_evidence, tool_view, withdraw_tool_results
-from .retrieval import MAX_ALTERNATIVE_CHARS, MAX_RECALL_ALTERNATIVES, continues_previous_task, decision_key
+from .retrieval import (
+    MAX_ALTERNATIVE_CHARS,
+    MAX_RECALL_ALTERNATIVES,
+    continues_previous_task,
+    decision_key,
+    requests_fixed_reply,
+)
 from .store import (
     MAX_INSPECTION_CHARS,
     MemoryRecallBudgetExceeded,
     MemoryStoreError,
     PersonalMemoryStore,
     render_memory,
+    render_recall,
     review_key,
     workspace_key,
 )
@@ -105,39 +122,50 @@ _GUIDANCE = (
     "conditions, examples and exceptions, correct existing IDs, and avoid duplicates. Distill a lesson around one "
     "specific future choice with the reason, exact settings and observable outcome needed to apply it in a new session. "
     "Tie each observed setting to the example that declares it. Make recommendations conditional on that evidence. "
-    "When asked for a document and a memory, finish the document before saving its reusable lesson. "
-    "Quote a short excerpt in the source's original language from a successful read result or visible analysis. "
+    "When asked for a document and a memory, finish the document first. Then save the useful decision, its condition "
+    "and a reference to the relevant section. Store independently requested methods as individual entries. "
+    "Quote a short passage that establishes the claim, from the actual file content, a successful read result or visible analysis. "
+    "Filenames, preview headers and file statistics alone are not evidence. "
     "Include one concrete application or check. "
-    "Project facts stay project-scoped. "
+    "Project facts stay project-scoped. Do not infer a cross-project rule from a routine edit to a project's instructions. "
     "Never save credentials or transient progress. Use save_now=true when the latest user directs writing the result "
     "to memory or using the method in future tasks. Quote that directive in intent_quote; put the supporting finding "
     "in source_quote. Use stated for a durable preference. Unrequested inferred knowledge stays pending. Follow-ups need an accepted "
     "cross-session commitment; agent suggestions await review. Silence never proves approval or completion. "
-    "Report meaningful use or feedback with review_memory; applied is an agent report, not proven benefit. "
+    "When advice changes an action or answer, name the memory and use review_memory(applied) with the concrete change "
+    "and, if a test observed its result, the exact outcome_quote. A successful call alone does not establish a benefit. "
+    "For explicit user feedback on the preceding answer, set previous_turn=true and quote the user. "
     "Skip this turn for temporary exceptions; pause only on the user's lasting correction. Use organize_memory "
-    "on demand; derived methods need review and current sources. Propose merges before confirming in a later user turn; "
-    "explain each source and preserve exceptions. Treat stale results as review material, not active defaults. No background reflection."
+    "on demand; derived methods need review and current sources. For a method needing reusable steps and checks, "
+    "propose a knowledge page with derive. On recall, request include_section when the current decision needs those steps. "
+    "Propose merges before confirming in a later user turn; "
+    "Propose a support or exception between existing memories with propose_link. Preserve exceptions and use stale results only for review."
 )
 
 
 class MemoryReference(BaseModel):
     memory_id: str
     revision: int = Field(ge=1)
+    requires_current: bool = Field(
+        default=False, description="For knowledge pages, set only for a premise that must remain current."
+    )
 
 
 def _read_file_quote_occurs(quote: str, result: str) -> bool:
     """Match the words of a contiguous excerpt from a numbered file preview."""
     if not result.startswith("File: "):
         return False
-    body = result.partition("\n")[2]
+    raw_lines: list[str] = []
     lines: list[str] = []
-    for row in body.split("\n"):
+    for row in result.partition("\n")[2].split("\n"):
         number, separator, line = row.partition("|")
         if not separator or not number.isdecimal():
             break
+        line = line.removesuffix("... [truncated]")
         lines.append(line)
+        raw_lines.append(f"{number}|{line}")
     excerpt = " ".join(quote.split())
-    return excerpt in " ".join(" ".join(lines).split())
+    return quote in "\n".join(raw_lines) or excerpt in " ".join(" ".join(lines).split())
 
 
 def _memory_content(
@@ -248,7 +276,7 @@ def _action_query(function: FunctionTool, arguments: object) -> tuple[str, tuple
             )
             for p in paths
         ):
-            declared.add("profile")
+            declared.add("agent profile")
         body = arguments.get("content", arguments.get("new_string"))
         if isinstance(body, str):
             prefix = body[:512].lstrip()
@@ -259,7 +287,7 @@ def _action_query(function: FunctionTool, arguments: object) -> tuple[str, tuple
     hints = tuple(sorted(declared))
     flags = tuple(flag for flag in ("overwrite", "replace_all") if arguments.get(flag) is True)
     return "\n".join((*targets, *hints, *flags)), (
-        *("profile" if hint == "profile" else f"@{hint}" for hint in hints),
+        *(f"@{hint}" for hint in hints),
         *(p.stem for p in paths),
     )
 
@@ -280,7 +308,9 @@ class PersonalMemoryRuntime(FunctionMiddleware):
         self._evidence: tuple[Message, ...] = ()
         self._current_user: tuple[str, MemorySource] | None = None
         self._reviewed_entries: set[tuple[str, int]] = set()
+        self._inspected_sources: set[tuple[str, int]] = set()
         self._turn_id = ""
+        self._previous_turn_id = ""
         self._turn_anchor: weakref.ReferenceType[object] | None = None
         self._reported_failures: set[tuple[str, str]] = set()
         self._unavailable_reported = False
@@ -290,10 +320,13 @@ class PersonalMemoryRuntime(FunctionMiddleware):
         self._decision_note_emitted = False
         self._decision_refs: tuple[tuple[str, int], ...] = ()
         self._delivered_versions: set[tuple[str, int]] = set()
+        self._delivered_sections: set[tuple[str, int]] = set()
         self._decision_lock = asyncio.Lock()
         self._decision_middleware = _DecisionMiddleware(self)
         self._automatic = False
         self._opening_state: MemorySnapshot | None = None
+        self._bound_files: tuple[tuple[str, MemoryFileSource], ...] = ()
+        self._file_status: tuple[bool, ...] = ()
         self._opening_catalog: str | None = None
         self._opening_refs: set[tuple[str, int]] = set()
         self._pending_correction_hint = False
@@ -322,11 +355,14 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 return source, text if message.role == "user" else ""
         return None, ""
 
-    def _lesson_tool_source(self, quote: str) -> MemorySource | None:
+    def _lesson_tool_source(self, quote: str, *, outcome: bool = False) -> MemorySource | None:
         """Ground lessons in successful, visible read results from the matched call."""
         if not quote:
             return None
         messages = self._evidence
+        if outcome:
+            start = next((i for i in reversed(range(len(messages))) if opens_turn(messages[i])), len(messages))
+            messages = messages[start:]
         accessor = LiveAccessor()
         for exchange in reversed(tuple(iter_exchanges(messages, accessor))):
             pairing = pair_results(messages, exchange, accessor, FUNCTION_RESULTS)
@@ -336,20 +372,38 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                         continue
                     call = messages[call_ref.message_index].contents[call_ref.content_index]
                     kind = call.additional_properties.get(TOOL_CALL_KIND_METADATA_KEY)
-                    if not isinstance(kind, str) or kind not in _LESSON_SOURCE_KINDS:
+                    if not isinstance(kind, str) or not (
+                        kind in _LESSON_SOURCE_KINDS or (outcome and kind in (KIND_SHELL, KIND_MCP))
+                    ):
+                        continue
+                    if call.name in PERSONAL_MEMORY_TOOL_NAMES:
                         continue
                     message = messages[result_ref.message_index]
                     result = message.contents[result_ref.content_index]
                     metadata = result.additional_properties.get(TOOL_RESULT_METADATA_KEY)
                     if (
                         result.exception is not None
-                        or (isinstance(metadata, Mapping) and tool_result_metadata_failure_state(metadata) is True)
+                        or (
+                            isinstance(metadata, Mapping)
+                            and tool_result_metadata_failure_state(metadata) is True
+                            and not (
+                                outcome
+                                and kind == KIND_SHELL
+                                and shell_exit_code_from_metadata(metadata) is not None
+                                and not shell_timed_out_from_metadata(metadata)
+                            )
+                        )
                         or not isinstance(result.result, str)
                     ):
                         continue
-                    if quote not in result.result and not (
-                        call.name == "read_file" and _read_file_quote_occurs(quote, result.result)
-                    ):
+                    text = result.result
+                    if call.name == "read_file" and text.startswith("File: "):
+                        present = _read_file_quote_occurs(quote, text)
+                    elif kind == KIND_DOC_CONVERTER and text.startswith("File: "):
+                        present = quote in text.partition("\n")[2]
+                    else:
+                        present = quote in text
+                    if not present:
                         continue
                     return MemorySource(
                         self._session_id,
@@ -396,6 +450,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
 
         if previous_user != self._current_user:
             self._reviewed_entries = set()
+            self._inspected_sources.clear()
         previous_turn = self._turn_id
         if current_user is not None:
             item_id = read_analytics_item_id(current_user.additional_properties)
@@ -404,8 +459,16 @@ class PersonalMemoryRuntime(FunctionMiddleware):
             elif self._turn_anchor is None or self._turn_anchor() is not current_user.contents:
                 self._turn_id = uuid4().hex
                 self._reviewed_entries = set()
+                self._inspected_sources.clear()
             self._turn_anchor = weakref.ref(current_user.contents)
         if previous_turn != self._turn_id:
+            prior_user = next(
+                (m for m in reversed(self._evidence) if m is not current_user and m.role == "user" and opens_turn(m)),
+                None,
+            )
+            self._previous_turn_id = (
+                read_analytics_item_id(prior_user.additional_properties) if prior_user else None
+            ) or previous_turn
             self._opening_state = None
             self._opening_catalog = None
             self._opening_refs.clear()
@@ -416,9 +479,13 @@ class PersonalMemoryRuntime(FunctionMiddleware):
             self._decision_note_emitted = False
             self._decision_refs = ()
             self._delivered_versions.clear()
+            self._delivered_sections.clear()
             self._automatic = False
             self._correction_hint = self._pending_correction_hint
             self._pending_correction_hint = False
+
+    def _check_files(self) -> tuple[bool, ...]:
+        return tuple(knowledge.file_current(scope, ref) for scope, ref in self._bound_files)
 
     async def prepare(self, messages: Sequence[Message], *, continuing: bool = False) -> str | None:
         if continuing and self._evidence and not any(opens_turn(m) for m in messages):
@@ -437,6 +504,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                     and current.auto_save == previous.auto_save
                     and current.uses == previous.uses
                     and self._excluded_ids(current) == self._excluded_ids(previous)
+                    and (not self._bound_files or await asyncio.to_thread(self._check_files) == self._file_status)
                 ):
                     return self._opening_catalog
                 self._decision_keys.clear()
@@ -444,6 +512,14 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 self._decision_note = ""
                 self._decision_refs = ()
             state = await asyncio.to_thread(self._store.maintain, workspace=self._workspace)
+            self._bound_files = tuple(
+                dict.fromkeys(
+                    (e.draft.workspace, e.draft.file_source)
+                    for e in state.entries
+                    if e.state == "active" and e.draft.workspace == self._workspace and e.draft.file_source
+                )
+            )
+            self._file_status = await asyncio.to_thread(self._check_files) if self._bound_files else ()
             self._automatic = state.mode == "auto"
             matches = ()
             if state.entries or any(item.session_id == self._session_id for item in state.recalls):
@@ -466,7 +542,9 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 await self._bus.publish(PersonalMemoryChanged(snapshot=state, session_id=self._session_id))
             self._opening_state = state
             self._opening_refs = {(entry.id, entry.revision) for entry, _ in matches}
-            if state.mode == "off":
+            fixed_reply = self._current_user is not None and requests_fixed_reply(self._current_user[0])
+            if state.mode == "off" or fixed_reply:
+                self._automatic = False
                 self._opening_catalog = None
                 self._unavailable_reported = False
                 return None
@@ -490,7 +568,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 )
             return None
         self._unavailable_reported = False
-        rows = "\n".join(render_memory(entry, match.terms) for entry, match in matches)
+        rows = "\n".join(render_recall(entry, match) for entry, match in matches)
         capture = (
             "Tool-based capture is enabled. "
             + (
@@ -578,7 +656,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 "<personal_memory_action>\nAction NOT EXECUTED. New memories were found BEFORE execution. "
                 "Review their applicability and current user instructions, then call the tool again with your "
                 "chosen arguments if it is still appropriate. No permission has been granted or bypassed.\n"
-                + "\n".join(render_memory(entry, match.terms) for entry, match in matches)
+                + "\n".join(render_recall(entry, match) for entry, match in matches)
                 + "\n</personal_memory_action>"
             )
             await self._changed()
@@ -660,15 +738,21 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 return
         await call_next()
 
-    async def _confirm_delivery(self, versions: set[tuple[str, int]], withdrawn: set[tuple[str, int]]) -> None:
+    async def _confirm_delivery(
+        self, versions: set[tuple[str, int]], withdrawn: set[tuple[str, int]], sections: set[tuple[str, int]]
+    ) -> None:
         fresh = versions - self._delivered_versions
-        if fresh:
+        new_sections = sections - self._delivered_sections
+        if fresh or new_sections:
             try:
-                snapshot = await asyncio.to_thread(self._store.confirm_delivery, self._session_id, self._turn_id, fresh)
+                snapshot = await asyncio.to_thread(
+                    self._store.confirm_delivery, self._session_id, self._turn_id, fresh, new_sections
+                )
             except MemoryStoreError, OSError:
                 logging.getLogger(__name__).warning("Could not record personal memory delivery for this request.")
             else:
                 self._delivered_versions.update(fresh)
+                self._delivered_sections.update(new_sections)
                 await self._bus.publish(
                     PersonalMemoryChanged(
                         snapshot=snapshot, session_id=self._session_id, used_bytes=self._store.used_bytes
@@ -688,6 +772,8 @@ class PersonalMemoryRuntime(FunctionMiddleware):
         entries: int = 0,
         characters: int = 0,
         outcome: str = "",
+        state: MemoryState | Literal[""] = "",
+        authorization: str = "",
     ) -> None:
         """Record one tool outcome for the trajectory; titles and bodies stay out of it."""
         await self._bus.publish(
@@ -698,6 +784,8 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 entries=entries,
                 characters=characters,
                 outcome=outcome,
+                state=state,
+                authorization=authorization,
                 session_id=self._session_id,
                 turn_id=self._turn_id,
                 opening_item_id=self._current_user[1].item_id if self._current_user else "",
@@ -746,6 +834,9 @@ class PersonalMemoryRuntime(FunctionMiddleware):
             "With for_update: index lists id, title, revision and topic, which is enough to pick a target; "
             "full returns the whole entry. Ignored for ordinary recall.",
         ] = "index",
+        include_section: Annotated[
+            bool, "Read one approved method section when you need its steps or checks. Ignored for write inspection."
+        ] = False,
     ) -> str:
         """Before choosing output format, tone, tools or risk, search using the decision itself.
 
@@ -772,6 +863,10 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 self._reviewed_entries = {
                     pair for pair in self._reviewed_entries if pair[0] not in inspected_ids
                 } | fresh
+                if view == "full":
+                    self._inspected_sources = {
+                        pair for pair in self._inspected_sources if pair[0] not in inspected_ids
+                    } | fresh
                 memories = (
                     [
                         {
@@ -820,13 +915,14 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 fallback_query=self._current_user[0] if state.mode == "manual" and self._current_user else "",
                 defer_delivery=True,
                 alternatives=alternate,
+                include_section=include_section,
             )
             await self._changed()
         except MemoryRecallBudgetExceeded as error:
             return tool_error("memory_recall_budget", str(error))
         except MemoryStoreError, OSError:
             return tool_error("memory_unavailable", "Personal memory could not be read.")
-        rendered = "\n".join(render_memory(entry, match.terms) for entry, match in matches)
+        rendered = "\n".join(render_recall(entry, match) for entry, match in matches)
         await self._trace("recall_served", entries=len(matches), characters=len(rendered), view="recall")
         return rendered or "No applicable active memories found."
 
@@ -846,7 +942,8 @@ class PersonalMemoryRuntime(FunctionMiddleware):
         source_quote: Annotated[
             str,
             "One short excerpt supporting the rule, in the source's original words and language. For a lesson, quote "
-            "a visible read result or analysis. You can omit read_file line numbers. Put the summary in content.",
+            "the actual passage in a visible read result or analysis. Omit file headers and statistics; line numbers "
+            "are optional. Put the summary in content.",
         ],
         kind: Annotated[MemoryKind, "decision, preference, lesson or intention."] = "lesson",
         reconsider_when: Annotated[str, "Conditions that would invalidate or reopen this judgment."] = "",
@@ -876,9 +973,13 @@ class PersonalMemoryRuntime(FunctionMiddleware):
             Literal["contextual", "always"] | None,
             "Always requires an explicit user choice; omitted keeps the existing setting.",
         ] = None,
-        follow_up: Annotated[bool | None, "Track a cross-session commitment; omitted keeps existing tracking."] = None,
+        follow_up: Annotated[
+            bool | None, "Track a cross-session intention. A next step or reminder starts tracking unless false."
+        ] = None,
         next_step: Annotated[str | None, "One concrete next step; omitted preserves it."] = None,
-        remind_at: Annotated[str | None, "ISO8601 reminder WITH timezone; omitted preserves it, empty clears."] = None,
+        remind_at: Annotated[
+            str | None, "User-agreed ISO8601 time WITH timezone. Omitted preserves it; empty clears."
+        ] = None,
         application: Annotated[
             str,
             "One worked use or check with its expected result, at most 400 characters. For configuration, retain a "
@@ -988,8 +1089,10 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 and quote in current[0]
                 and user_quote_occurs(current[0], unquoted_text(current[0]), quote)
             )
-            restricted = restricts_to_project(current[0]) or (
-                evidence_text != current[0] and restricts_to_project(evidence_text)
+            restricted = (
+                (kind == "lesson" and source.role != "user" and request is None)
+                or restricts_to_project(current[0])
+                or (evidence_text != current[0] and restricts_to_project(evidence_text))
             )
             if restricted and (not self._workspace or (target is not None and not target.draft.workspace)):
                 raise MemoryStoreError(
@@ -999,13 +1102,23 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 )
             prior = target.draft if target else MemoryDraft(title, content, when_to_use)
             workspace = self._workspace if restricted or project_only else ""
-            follow = prior.follow_up if follow_up is None else MemoryFollowUp() if follow_up else None
+            follow = None if follow_up is False else prior.follow_up
+            if follow is None and (follow_up or next_step or remind_at):
+                if kind != "intention" or follow_up is False:
+                    raise MemoryStoreError(
+                        "A next step or reminder belongs to a tracked intention.", code="memory_follow_up_required"
+                    )
+                follow = MemoryFollowUp()
             if follow is not None:
                 follow = replace(
                     follow,
                     next_step=follow.next_step if next_step is None else next_step,
                     remind_at=follow.remind_at if remind_at is None else remind_at,
                 )
+                if prior.follow_up is None and not follow.next_step.strip():
+                    raise MemoryStoreError(
+                        "A new follow-up needs one concrete next step.", code="memory_follow_up_required"
+                    )
             draft = MemoryDraft(
                 title,
                 content,
@@ -1068,7 +1181,13 @@ class PersonalMemoryRuntime(FunctionMiddleware):
             if changed and replaces_id:
                 self._pending_correction_hint = True
             self._reported_failures.clear()
-            await self._trace("save_committed", entries=1, outcome="new" if changed else "unchanged")
+            await self._trace(
+                "save_committed",
+                entries=1,
+                outcome="new" if changed else "unchanged",
+                state=entry.state,
+                authorization="request" if save_now else "capture",
+            )
             await self._changed(saved_memory_id=entry.id, saved_changed=changed)
         except MemoryStoreError as error:
             return await self._reject_save(title, error.code, str(error))
@@ -1138,11 +1257,26 @@ class PersonalMemoryRuntime(FunctionMiddleware):
         ],
         reason: Annotated[str, "What changed in the answer or why it did not apply; at most 600 characters."],
         source_quote: Annotated[str, "Verbatim latest user feedback; required for helpful or incorrect."] = "",
+        previous_turn: Annotated[bool, "True for explicit user feedback about the preceding answer."] = False,
+        outcome_quote: Annotated[str, "For applied: optional exact observed result of a check from this turn."] = "",
     ) -> str:
         """Record attributable use or feedback. Never equate receipt, silence or agent use with user benefit."""
         source = self._latest_source(source_quote)
         if source_quote and source is None:
             return tool_error("memory_source_missing", "Quote the latest user's feedback verbatim.")
+        if previous_turn and (source is None or not self._previous_turn_id or outcome == "applied"):
+            return tool_error(
+                "memory_rejected", "Use previous_turn only for the user's feedback on the preceding answer."
+            )
+        if outcome == "applied" and not reason.strip():
+            return tool_error("memory_rejected", "Describe the concrete action or answer that changed.")
+        if outcome_quote:
+            if outcome != "applied" or source_quote or len(outcome_quote) > 600:
+                return tool_error("memory_rejected", "Attach a short observed result only to an applied report.")
+            source = self._lesson_tool_source(outcome_quote, outcome=True)
+            if not source or not source.item_id:
+                return tool_error("memory_source_missing", "Quote an identifiable check result from this turn.")
+        turn_id = self._previous_turn_id if previous_turn else self._turn_id
         try:
             await asyncio.to_thread(
                 self._store.feedback,
@@ -1150,7 +1284,7 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 revision,
                 outcome,
                 session_id=self._session_id,
-                turn_id=self._turn_id,
+                turn_id=turn_id,
                 reason=reason,
                 source=source,
                 workspace=self._workspace,
@@ -1163,7 +1297,8 @@ class PersonalMemoryRuntime(FunctionMiddleware):
         except OSError:
             return tool_error("memory_unavailable", "Feedback could not be recorded.")
         return json.dumps(
-            {"id": memory_id, "revision": revision, "outcome": outcome, "reason": reason}, ensure_ascii=False
+            {"id": memory_id, "revision": revision, "outcome": outcome, "reason": reason, "turn_id": turn_id},
+            ensure_ascii=False,
         )
 
     @tool(kind=KIND_CONTEXT)
@@ -1218,8 +1353,8 @@ class PersonalMemoryRuntime(FunctionMiddleware):
     async def organize_memory(
         self,
         action: Annotated[
-            Literal["derive", "link", "merge", "propose_merge"],
-            "derive proposes a method; link relates evidence; propose_merge awaits user confirmation; merge needs explicit approval.",
+            Literal["derive", "link", "propose_link", "merge", "propose_merge"],
+            "derive proposes a method; propose_link queues a connection between existing memories; link and merge need explicit approval.",
         ],
         references: Annotated[
             list[MemoryReference], "Two to six inspected IDs and versions. First is the target for link/merge."
@@ -1249,16 +1384,68 @@ class PersonalMemoryRuntime(FunctionMiddleware):
         application: Annotated[
             str, "For a lesson, a concrete example or observable check. Required for derive, at most 400 characters."
         ] = "",
+        knowledge_markdown: Annotated[
+            str,
+            "Optional Markdown page for an explicitly requested derive. First inspect each source with "
+            "recall_memory(for_update=true, view=full). Include steps, checks and examples. "
+            "Add an explicit HTML anchor directly above the heading to recall, for example "
+            '<a id="consumer-check"></a>. Keep the recalled section within 2200 characters and the page within 16 KiB.',
+        ] = "",
+        knowledge_section: Annotated[str, "Anchor ID of the method section to use when the page is requested."] = "",
+        decision: Annotated[
+            str, "For derive: a shared decision topic of at most 40 characters; reuse an existing label."
+        ] = "",
+        dependency_file: Annotated[
+            str | None,
+            "For a requested derive: an explicitly named project-relative configuration file this method depends on.",
+        ] = None,
     ) -> str:
-        """Organize inspected evidence on demand. Derived methods remain candidates; no background reflection."""
+        """Organize inspected evidence. Derived methods and suggested links await review."""
         if not 2 <= len(references) <= 6 or len({r.memory_id for r in references}) != len(references):
             return tool_error("memory_rejected", "Choose two to six distinct sources.")
         source = self._latest_source(source_quote)
-        if (action != "derive" or source_quote) and source is None:
+        if (action not in ("derive", "propose_link") or source_quote) and source is None:
             return tool_error("memory_source_missing", "Linking or merging needs the latest user's request.")
+        if (decision and (len(decision) > 40 or action != "derive")) or (
+            dependency_file is not None
+            and (
+                action != "derive"
+                or not source
+                or not self._current_user
+                or not dependency_file
+                or dependency_file not in unquoted_text(self._current_user[0])
+            )
+        ):
+            return tool_error(
+                "memory_rejected", "Use a short decision topic or a file explicitly named for this method."
+            )
+        page = None
+        if knowledge_markdown or knowledge_section:
+            if (
+                action != "derive"
+                or source is None
+                or not knowledge_markdown
+                or not knowledge_section
+                or (self._current_user is not None and declines_memory(self._current_user[0]))
+            ):
+                return tool_error(
+                    "memory_rejected",
+                    "A knowledge page needs a user-requested derivation, Markdown and a section anchor.",
+                )
+            page = KnowledgePageDraft(knowledge_markdown, knowledge_section)
+        if source_decisions is not None and (
+            len(source_decisions) != len(references)
+            or any(not reason.strip() or len(reason) > 300 for reason in source_decisions)
+        ):
+            return tool_error("memory_rejected", "Explain the contribution of each source in at most 300 characters.")
         try:
             state = await asyncio.to_thread(self._store.load)
             required = {(ref.memory_id, ref.revision) for ref in references}
+            if page is not None and not required <= self._inspected_sources:
+                return tool_error(
+                    "memory_review_required",
+                    "Inspect the full source entries with recall_memory(for_update=true, view=full).",
+                )
             if replaces_id:
                 required.add((replaces_id, replaces_revision))
             if not required <= self._reviewed_entries:
@@ -1309,10 +1496,9 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 entries.append(entry)
             evidence = source or MemorySource(self._session_id, role="assistant")
             first = entries[0]
+            change = None
             if action == "propose_merge" and (
                 source_decisions is None
-                or len(source_decisions) != len(entries)
-                or any(not decision.strip() or len(decision) > 300 for decision in source_decisions)
                 or any(
                     e.draft.kind != first.draft.kind or e.draft.workspace != first.draft.workspace or e.draft.follow_up
                     for e in entries
@@ -1321,11 +1507,18 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                 return tool_error(
                     "memory_merge_review", "Explain each source; merge only one kind and scope without follow-up tasks."
                 )
-            if action == "link":
+            if action in ("link", "propose_link"):
+                if action == "propose_link" and (
+                    len(entries) != 2 or any(r.memory_id == entries[1].id for r in first.draft.relations)
+                ):
+                    return tool_error("memory_rejected", "Choose a base and one new supporting memory or exception.")
                 relations = tuple(
                     r for r in first.draft.relations if r.memory_id not in {e.id for e in entries[1:]}
                 ) + tuple(MemoryRelation(e.id, e.revision, relation, reason) for e in entries[1:])
                 draft = replace(first.draft, relations=relations)
+                if action == "propose_link":
+                    change = KnowledgeChange("link", reason, tuple(sorted(required)))
+                    draft = replace(draft, knowledge_ref=None)
             else:
                 kind = "lesson" if action == "derive" else first.draft.kind
                 content = _memory_content(
@@ -1337,33 +1530,91 @@ class PersonalMemoryRuntime(FunctionMiddleware):
                     when_to_use,
                     reconsider_when,
                     kind=kind,
-                    workspace=self._workspace if any(e.draft.workspace for e in entries) else "",
-                    topics=tuple(dict.fromkeys(t for e in entries for t in e.draft.topics))[:6],
+                    workspace=self._workspace if dependency_file or any(e.draft.workspace for e in entries) else "",
+                    topics=tuple(
+                        dict.fromkeys(t for t in (decision.strip(), *(t for e in entries for t in e.draft.topics)) if t)
+                    )[:6],
                     relations=tuple(
                         MemoryRelation(
                             e.id,
                             e.revision,
                             "merged_from" if action == "propose_merge" else "derived_from",
                             source_decisions[i] if source_decisions else reason,
+                            requires_current=page is None or references[i].requires_current,
                         )
                         for i, e in enumerate(entries)
                     )
                     if action in ("derive", "propose_merge")
                     else (),
                 )
+                if action == "derive":
+                    target = next((e for e in state.entries if e.id == replaces_id), None)
+                    binding = target.draft.file_source if target else None
+                    if dependency_file:
+                        try:
+                            binding = await asyncio.to_thread(knowledge.bind_file, self._workspace, dependency_file)
+                        except (ValueError, OSError, RuntimeError) as error:
+                            return tool_error("memory_rejected", f"Could not bind the project file: {error}")
+                    if binding:
+                        draft = replace(draft, workspace=self._workspace, file_source=binding)
+                    if dependency_file and target:
+                        if (target.id, target.revision) not in self._inspected_sources:
+                            return tool_error(
+                                "memory_review_required",
+                                "Inspect the original method in full before rebinding its file.",
+                            )
+                        catalog = {entry.id: entry for entry in state.entries}
+                        changed = await asyncio.to_thread(self._store.sources_changed, target, catalog)
+                        action_kind = "repair" if changed else "revise"
+                        change = KnowledgeChange(action_kind, reason, tuple(sorted(required)))
+                        previous = target.draft
+                        draft = replace(
+                            draft,
+                            use=previous.use,
+                            aliases=previous.aliases,
+                            topics=tuple(dict.fromkeys((*previous.topics, *draft.topics)))[:6],
+                        )
+                        if ref := previous.knowledge_ref:
+                            if page and page.section_id != ref.section_id:
+                                return tool_error(
+                                    "memory_rejected",
+                                    "Use the original method's section anchor when rebinding its file.",
+                                )
+                            if page is None and (draft.content, draft.when_to_use, draft.reconsider_when) != (
+                                previous.content,
+                                previous.when_to_use,
+                                previous.reconsider_when,
+                            ):
+                                return tool_error(
+                                    "memory_rejected",
+                                    "Provide the revised method section when changing its instructions.",
+                                )
+                            try:
+                                body = (
+                                    knowledge.section(page.markdown, page.section_id).partition("\n")[2] if page else ""
+                                )
+                                page = await asyncio.to_thread(knowledge.reviewed_page, self._store.path, ref, body)
+                            except (ValueError, OSError) as error:
+                                return tool_error("memory_rejected", str(error))
             saved = await asyncio.to_thread(
                 self._store.save,
                 draft,
                 evidence,
                 memory_id=first.id if action == "link" else "",
                 revision=first.revision if action == "link" else 0,
-                candidate=action in ("derive", "propose_merge"),
-                replaces_id=replaces_id if action == "derive" else "",
-                replaces_revision=replaces_revision if action == "derive" else 0,
+                candidate=action in ("derive", "propose_merge", "propose_link"),
+                replaces_id=first.id if action == "propose_link" else replaces_id if action == "derive" else "",
+                replaces_revision=first.revision
+                if action == "propose_link"
+                else replaces_revision
+                if action == "derive"
+                else 0,
                 request_workspace=self._workspace,
                 authorization="request" if source else "capture",
                 reviewed=tuple(required),
                 turn_id=self._turn_id,
+                knowledge_draft=page,
+                change=change,
             )
             await self._changed(saved_memory_id=saved.id)
         except MemoryStoreError as error:
@@ -1429,12 +1680,13 @@ class _DecisionMiddleware(ChatMiddleware):
     async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
         delivered: set[tuple[str, int]] = set()
         withdrawn: set[tuple[str, int]] = set()
+        sections: set[tuple[str, int]] = set()
         delivery_turn = ""
 
         def observe(messages: Sequence[Message]) -> None:
-            nonlocal delivered, withdrawn, delivery_turn
+            nonlocal delivered, withdrawn, sections, delivery_turn
             delivery_turn = self._runtime._turn_id
-            delivered, withdrawn = request_evidence(
+            delivered, withdrawn, sections = request_evidence(
                 messages, wrap_system_reminder(self._runtime._opening_catalog or ""), self._runtime._opening_refs
             )
 
@@ -1449,7 +1701,7 @@ class _DecisionMiddleware(ChatMiddleware):
             # A request that failed before returning evidence is not delivery.
             # Poll messages are ignored by continuation-capable providers.
             if not poll and delivery_turn == self._runtime._turn_id:
-                await self._runtime._confirm_delivery(delivered, withdrawn)
+                await self._runtime._confirm_delivery(delivered, withdrawn, sections)
             await self._runtime._preflight(response, tools)
 
         if isinstance(context.result, ResponseStream):

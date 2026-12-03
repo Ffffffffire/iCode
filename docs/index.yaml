@@ -31,6 +31,11 @@ topics:
           zh-Hans: 个性化记忆
           en: Personalized Memory
         path: guides/daily-use/personalized-memory.md
+      - id: personalized_memory_dreaming
+        labels:
+          zh-Hans: 后台经验复盘
+          en: Background memory review
+        path: guides/daily-use/personalized-memory-dreaming.md
       - id: memory_demo
         path: guides/configuration/memory-demo.md
   - id: running

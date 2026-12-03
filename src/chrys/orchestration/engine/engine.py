@@ -544,6 +544,7 @@ class AgentEngine:
         if self._subscribed:
             return
         self._subscribed = True
+        self._personal_memory.start_background(lambda: self.active_model_profile, lambda: not self.execution_busy())
         await self._bus.subscribe(UserMessage, self._on_user_message)
         await self._bus.subscribe(PersonalMemoryCommand, self._on_personal_memory)
         await self._bus.subscribe(PersonalMemoryTrace, self._on_personal_memory_trace)
@@ -628,6 +629,7 @@ class AgentEngine:
     async def _release_resources(self) -> None:
         try:
             try:
+                await self._personal_memory.close_background()
                 await self._side_questions.close()
             finally:
                 await self._lifecycle.shutdown()

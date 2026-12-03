@@ -10848,6 +10848,30 @@ msgstr "始终可用"
 msgid "tui.personal_memory.applied"
 msgstr "智能体声明采用"
 
+#. English: Add relationship
+#. chrys-meta={"fingerprint":"58f935281ca7ad5718880e7b7b760ade6b2cd3c7db36077c3718e1a2f1a36673","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.apply_link"
+msgstr "添加关联"
+
+#. English: Update method
+#. chrys-meta={"fingerprint":"447f75438e0aa58de8489ca8ad753cd67374c7f13c8edca38352f28a26a8c203","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.apply_method"
+msgstr "更新原方法"
+
+#. English: Apply repair
+#. chrys-meta={"fingerprint":"750610299e43f798c708645452f57e51638ed483fcd65a896c2f0b3eda9531ae","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.apply_repair"
+msgstr "应用修复"
+
+#. English: Retire original method
+#. chrys-meta={"fingerprint":"003e34f690b971ea188dde3880e508d705231cfd9f596b7ba7a522323c5a3ab5","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.apply_retire"
+msgstr "停用原方法"
+
 #. English: Pause
 #. chrys-meta={"fingerprint":"73bddc1dd518d4cfa9b01d3bc69b5cf6f4e53b4a24801aa3770c33a7a8f9c58e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
@@ -10904,6 +10928,18 @@ msgstr[0] "忘记选中及依赖的共 {count} 条记忆，并删除它们的修
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.batch_limit"
 msgstr "每次最多选择 25 条记忆。"
+
+#. English: Previous version · {content}
+#. chrys-meta={"fingerprint":"7e9d9ab5fc6d167e82ac6f083b4b8613fe1c80eade17a0bc58c823d5d3cae6fb","multiline":false,"placeholders":["content"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.before_change"
+msgstr "原版本 · {content}"
+
+#. English: Bound project file · {path}
+#. chrys-meta={"fingerprint":"87eaf2dc9901b6cef1705454e83ad1213c20550322e5bdc46994470ed368ee90","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.bound_file"
+msgstr "依赖的项目文件 · {path}"
 
 #. English: Cancel
 #. chrys-meta={"fingerprint":"ee3eb6e02cd8772be8786b7d714f54bf90abe5d0f0523aebf9c292a1e48c7d3d","multiline":false,"placeholders":[]}
@@ -10992,6 +11028,13 @@ msgstr "已完成"
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.confirm_conditions"
 msgstr "保留条件"
+
+#. English: Applying this selection will also retire these original methods:
+#. {titles}
+#. chrys-meta={"fingerprint":"12da92d5d33b7f8dd87a0ec8d1a732ce4bbe76d7ee30f20b00b3b6ab05d279f4","multiline":false,"placeholders":["titles"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.confirm_retire_batch"
+msgstr "应用所选提案时，也会停用以下原方法：{titles}"
 
 #. English: Other suggestions ({pending})
 #. chrys-meta={"fingerprint":"a77047f5478819afad90ee9357a6e9925141143846c42c818d12c9c3fda4df7c","multiline":false,"placeholders":["pending"]}
@@ -11139,6 +11182,105 @@ msgstr "退出多选"
 msgid "tui.personal_memory.draft_busy"
 msgstr "请先处理当前草稿，再继续这个待办。"
 
+#. English: Running in another window
+#. chrys-meta={"fingerprint":"2ff11b499462a7502ec39c3cdd9934cc2f9e49fac2825315c896a0c35a346395","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_busy"
+msgstr "其他窗口正在复盘"
+
+#. English: History reviewed
+#. chrys-meta={"fingerprint":"1216ca7ee6119f4fc3d38c93364a9ddcf830cbc21682009ace3f9a7ed7ddf060","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_complete"
+msgstr "本轮复盘完成"
+
+#. English: Background review evidence
+#. chrys-meta={"fingerprint":"7d23a76112706b3c5f5edb34b76925996f762fdf78ac51a1f4fa334b094798f9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_evidence"
+msgstr "后台复盘依据"
+
+#. English: Waiting for weekly review
+#. chrys-meta={"fingerprint":"2b36c0e7082e4e14ed90b8eab91fc0aa6581417f66b09cff7ee354ea42761cfe","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_idle"
+msgstr "等待每周复盘"
+
+#. English: Weekly limit reached
+#. chrys-meta={"fingerprint":"0fb06cc1f95d0b461ba1df5d080ced0d026f69b7b9359a696e43e23bebc469cb","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_limit"
+msgstr "已达本周批次上限"
+
+#. English: Select a model to run a background review.
+#. chrys-meta={"fingerprint":"c67672213e94153ef0f9957073f5c6c2621b6400f946a0036706ba6d4da6dd55","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_no_model"
+msgstr "请先选择用于后台复盘的模型。"
+
+#. English: Review now
+#. chrys-meta={"fingerprint":"e3c616b16ba9560e57dc12af46b3fa7040486595516898119b54a95714ac94db","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_now"
+msgstr "立即复盘"
+
+#. English: Send new iCode evidence to the current model for one background
+#. review. You can keep chatting.
+#. chrys-meta={"fingerprint":"0e09c1523bd4fa96914ecefa34585658052859e0a165bab4376b8dd9722c316a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_now_tip"
+msgstr "使用当前模型在后台复盘一次 iCode 的新增证据，可以继续聊天。"
+
+#. English: Manual review
+#. chrys-meta={"fingerprint":"d1c9883f12fa55b2a88e9d98125880cfcec8ac277cb51e700e0774ecec5cf436","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_off"
+msgstr "手动复盘"
+
+#. English: Weekly review
+#. chrys-meta={"fingerprint":"eb8eb645fd11bec4140d6f1d304829782ffa80655f3fe8042c780ef555595880","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_on"
+msgstr "每周复盘"
+
+#. English: Paused
+#. chrys-meta={"fingerprint":"6e1674756d601e063a27ba0a862b47f71ce8458dda1046da1ddd41bc83987d70","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_paused"
+msgstr "已暂停"
+
+#. English: {phase} · {done}/{total} sources · {proposed} new suggestions ·
+#. {errors} errors
+#. chrys-meta={"fingerprint":"8b987ba0ced5489abc8620a7afe792f1ba3dd162a65e29dacda6621c9f1f74ce","multiline":false,"placeholders":["done","errors","phase","proposed","total"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_progress"
+msgstr "{phase} · 已核查 {done}/{total} 个来源 · 本轮新增 {proposed} 条建议 · {errors} 项异常"
+
+#. English: Some sources need a retry
+#. chrys-meta={"fingerprint":"2dbcd529bc2c3e6b44e0b2f4bd065369c96edd84c72ebd20a270a06d76522710","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_retry"
+msgstr "部分来源待重试"
+
+#. English: Reviewing history
+#. chrys-meta={"fingerprint":"06af7844d496c444c888b94f490c41179252c0bd495576d4e5feedad799d1e1e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_scanning"
+msgstr "正在复盘"
+
+#. English: Approved memory
+#. chrys-meta={"fingerprint":"313d96ebe21c77d783896b8a632c5caa10c2e0ea9e9f06302e2c4a39afe52357","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_source"
+msgstr "已生效的知识"
+
+#. English: Weekly review checks related new iCode evidence with the current
+#. model. Suggestions wait for approval.
+#. chrys-meta={"fingerprint":"f42e654b78fbec14595686bd6f82211d8e975062c6ee6fb2383bc36136578018","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_tip"
+msgstr "每周使用当前模型核对相关的新增 iCode 证据，建议由你确认后生效。"
+
 #. English: Edit
 #. chrys-meta={"fingerprint":"bfae2b0cd1f29383075dc578f077e20bc8bc53eb5166a7c77df66aeff6d39865","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
@@ -11200,6 +11342,12 @@ msgstr "请检查具体做法、适用情境和长度。由资料提炼的经验
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.fail_duplicate"
 msgstr "已有相关记忆，请编辑原条目。"
+
+#. English: The approved knowledge page could not be opened.
+#. chrys-meta={"fingerprint":"f27fd590506414127a0e95e75a02f0237ed146f82f082fe2191596f47b5c661b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.fail_knowledge"
+msgstr "无法打开已确认的知识页。"
 
 #. English: This memory was paused. Restore the existing entry to use it again.
 #. chrys-meta={"fingerprint":"b05afefb75967f48cc2ee65083d83201e3eb107f434e677cc3ebf73ff72c1494","multiline":false,"placeholders":[]}
@@ -11347,6 +11495,24 @@ msgstr "↑/↓ 移动 · Enter 详情 · 空格选择 · Esc 返回 · Delete �
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.kind"
 msgstr "类型"
+
+#. English: Knowledge page
+#. chrys-meta={"fingerprint":"d62a573bdb3387a7b2da5b45a03dd97dae3a2f3e1681cffa0a80b4e591eafe5f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.knowledge_page"
+msgstr "知识页"
+
+#. English: Preview knowledge draft
+#. chrys-meta={"fingerprint":"25e38249f5f7891e7019cd745dd002d5a758a6c622e79668597dc46d994831cc","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.knowledge_preview"
+msgstr "预览知识草稿"
+
+#. English: Section provided: {section}
+#. chrys-meta={"fingerprint":"950fc7e84251e97282de38535d8165eafec4a516178b5e852b57ecb332cc48d3","multiline":false,"placeholders":["section"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.knowledge_provided"
+msgstr "已提供小节 {section}"
 
 #. English: Last recorded recall: {date}
 #. chrys-meta={"fingerprint":"04ad640d2ab7681ab942aa3dfb4521a7bf0b5a756ec96890e7bfda66f893a7b2","multiline":false,"placeholders":["date"]}
@@ -11549,20 +11715,22 @@ msgstr "与同类型、同范围的记忆内容相同：{partners}"
 
 #. English: Review my habits and conditional experience about {topic}. Inspect
 #. these memories: {references}. Propose a concise synthesis or merge, explain
-#. what each source contributes and which exceptions remain. Wait for my
+#. what each source contributes and which exceptions remain. If a reusable
+#. method needs steps and checks, propose a knowledge page. Wait for my
 #. confirmation before retiring sources.
-#. chrys-meta={"fingerprint":"6b32307907387c831630316ad200ce271caba8cf843f1dd682aba0a9040920c9","multiline":false,"placeholders":["references","topic"]}
+#. chrys-meta={"fingerprint":"494734e1bd29dd064aca6b2561633dbd95af73b7f7e2968c697ed85156c2a51f","multiline":false,"placeholders":["references","topic"]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.organize_prompt"
-msgstr "复盘我在{topic}方面的习惯和有条件的经验。请检查这些记忆：{references}。提出简洁的归纳或合并建议，说明每条来源的贡献和仍需保留的例外；停用来源前等待我确认。"
+msgstr "复盘我在{topic}方面的习惯和经验。请检查这些记忆 {references}，提出简洁的归纳或合并建议，说明每条来源的贡献和要保留的例外。如果方法需要操作步骤和验收方式，请提出一份知识页。停用来源前请等我确认。"
 
 #. English: Review my habits and conditional experience about {topic}. Propose
-#. a concise synthesis or merge and explain which exceptions remain. Wait for
+#. a concise synthesis or merge and explain which exceptions remain. If a
+#. reusable method needs steps and checks, propose a knowledge page. Wait for
 #. my confirmation before retiring sources.
-#. chrys-meta={"fingerprint":"a43e26324d9617f5206a34b00750e973e60d1574fa673cebc869ecf8d2c7fbac","multiline":false,"placeholders":["topic"]}
+#. chrys-meta={"fingerprint":"5c75d518c17001e0626bf840cf478dc15542a03708b59447169ace4ff4a5f33e","multiline":false,"placeholders":["topic"]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.organize_prompt_topic"
-msgstr "复盘我在{topic}方面的经验和有条件的经验。提出简洁的归纳或合并建议，说明仍需保留的例外；停用来源前等待我确认。"
+msgstr "复盘我在{topic}方面的习惯和经验。请提出简洁的归纳或合并建议，说明要保留的例外。如果方法需要操作步骤和验收方式，请提出一份知识页。停用来源前请等我确认。"
 
 #. English: Similar content
 #. chrys-meta={"fingerprint":"0137ce6b7b3b6bc2bc4f69efdde63525128f86f150d9c3393317364f5f65cdc5","multiline":false,"placeholders":[]}
@@ -11678,6 +11846,12 @@ msgstr "召回阶段：{layer}"
 #: src/chrys/app/tui/personal_memory_messages.py
 msgid "tui.personal_memory.recall_tip"
 msgstr "已提供给智能体参考，不代表已在回答中正确采用。"
+
+#. English: Found through {title}
+#. chrys-meta={"fingerprint":"5d98e534e40f03c6f15e99d2b0beb9b6513399d0913860b35cfd938b97173ccc","multiline":false,"placeholders":["title"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.recall_via"
+msgstr "由「{title}」带出"
 
 #. English: This turn
 #. chrys-meta={"fingerprint":"823faa63bd722780fe8c6c7105372225e699fa2c9d9d4f65f235eb6aa429d519","multiline":false,"placeholders":[]}

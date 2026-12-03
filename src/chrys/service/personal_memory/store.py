@@ -16,6 +16,7 @@ import math
 import os
 import re
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from itertools import islice, pairwise
@@ -26,9 +27,13 @@ from uuid import uuid4
 
 from chrys.foundation.events.personal_memory import PendingConsent
 from chrys.foundation.models.personal_memory import (
+    KnowledgeChange,
+    KnowledgePageDraft,
+    KnowledgeSectionRef,
     MemoryActivity,
     MemoryDraft,
     MemoryFeedback,
+    MemoryFileSource,
     MemoryFollowUp,
     MemoryMatch,
     MemoryMode,
@@ -44,8 +49,16 @@ from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import atomic_write_owner_only_text, secure_open_owner_only_binary
 from chrys.foundation.util.lock import FileLock
 
-from . import activity, lifecycle
-from .retrieval import MemoryRetriever, continues_previous_task, decision_key, decision_terms, linked_to_decision
+from . import activity, knowledge, lifecycle
+from .retrieval import (
+    MemoryRetriever,
+    continues_previous_task,
+    decision_key,
+    decision_terms,
+    focused_advice,
+    linked_to_decision,
+    requests_fixed_reply,
+)
 from .titles import title_problem
 
 _log = logging.getLogger(__name__)
@@ -53,6 +66,8 @@ _log = logging.getLogger(__name__)
 MAX_BYTES = 64 * 1024 * 1024
 STORE_VERSION = 4  # The format of a plain MemorySnapshot without a private proposal inbox.
 _VERSION_WITH_PROPOSALS = 5
+_VERSION_WITH_KNOWLEDGE = 6
+_VERSION_WITH_DREAMING = 7
 MAX_PENDING_PER_CHAT = 20
 MAX_REVISIONS = 1
 MAX_RECALLS = 40
@@ -64,6 +79,7 @@ MAX_TURN_SEARCHES = 3
 MAX_TURN_RECALLED = 15
 MAX_TURN_CONTEXT_CHARS = 18000
 MAX_BATCH = 25
+_PAGE_SOURCES = "\n\n<!-- iCode source memories -->\n# Source memories\n\n"
 
 
 class MemoryStoreError(ValueError):
@@ -120,6 +136,14 @@ def _validate_draft(draft: MemoryDraft) -> None:
         raise MemoryStoreError("Title and memory are required.")
     if draft.kind not in ("decision", "preference", "lesson", "intention"):
         raise MemoryStoreError("Unknown memory kind.")
+    if draft.knowledge_ref is not None:
+        if draft.kind != "lesson":
+            raise MemoryStoreError("Knowledge pages belong to a method.")
+        knowledge.validate_ref(draft.knowledge_ref)
+    if draft.file_source:
+        if draft.kind != "lesson":
+            raise MemoryStoreError("A project file can be bound only to a method.")
+        knowledge.validate_file_source(draft.workspace, draft.file_source)
     if draft.use not in ("contextual", "always") or (draft.use == "always" and draft.kind != "preference"):
         raise MemoryStoreError("Only explicitly selected collaboration preferences can be always available.")
     if len(draft.topics) > 6 or any(not isinstance(t, str) or not 1 <= len(t.strip()) <= 40 for t in draft.topics):
@@ -159,6 +183,8 @@ def _validate_draft(draft: MemoryDraft) -> None:
             or not isinstance(relation.reason, str)
             or relation.kind not in ("supports", "exception", "derived_from", "merged_from")
             or type(relation.revision) is not int
+            or type(relation.requires_current) is not bool
+            or (not relation.requires_current and relation.kind != "derived_from")
             or relation.revision < 1
             or not 1 <= len(relation.reason.strip()) <= 300
         ):
@@ -185,6 +211,10 @@ def _draft(raw: dict[str, Any]) -> MemoryDraft:
     values["relations"] = tuple(MemoryRelation(**item) for item in values.get("relations", ()))
     if values.get("follow_up") is not None:
         values["follow_up"] = MemoryFollowUp(**values["follow_up"])
+    if values.get("knowledge_ref") is not None:
+        values["knowledge_ref"] = KnowledgeSectionRef(**values["knowledge_ref"])
+    if values.get("file_source") is not None:
+        values["file_source"] = MemoryFileSource(**values["file_source"])
     draft = MemoryDraft(**values)
     _validate_draft(draft)
     return draft
@@ -207,6 +237,7 @@ def _activity(raw: dict[str, Any]) -> MemoryActivity:
         memory_source=_source(raw["memory_source"]) if raw.get("memory_source") else None,
         source=_source(raw["source"]) if raw.get("source") else None,
         removed_ids=tuple(raw.get("removed_ids", ())),
+        context_key=raw.get("context_key", ""),
     )
     if (
         type(event.sequence) is not int
@@ -222,11 +253,14 @@ def _activity(raw: dict[str, Any]) -> MemoryActivity:
                 event.turn_id,
                 event.actor,
                 event.detail,
+                event.context_key,
                 *event.removed_ids,
             )
         )
     ):
         raise MemoryStoreError("Invalid memory activity.")
+    if event.context_key and re.fullmatch(r"[a-f0-9]{24}", event.context_key) is None:
+        raise MemoryStoreError("Invalid memory activity context.")
     return event
 
 
@@ -294,10 +328,25 @@ def _check_active_overlap(
 
 def _entry(raw: dict[str, Any]) -> PersonalMemory:
     values = dict(raw)
+    if (change := values.get("change")) is not None:
+        values["change"] = KnowledgeChange(
+            change["action"],
+            change["reason"],
+            tuple(tuple(ref) for ref in change["checked"]),
+            change.get("observed_file", ""),
+        )
     values["draft"] = _draft(values["draft"])
     values["source"] = _source(values["source"])
     if values.get("retired_by") is not None:
         values["retired_by"] = _source(values["retired_by"])
+    if values.get("knowledge_draft") is not None:
+        values["knowledge_draft"] = KnowledgePageDraft(**values["knowledge_draft"])
+    values["rejected_revisions"] = tuple(values.get("rejected_revisions", ()))
+    values["dream_sources"] = tuple(_source(item) for item in values.get("dream_sources", ()))
+    if len(values["dream_sources"]) > 6 or any(
+        item.role not in ("assistant", "tool", "memory", "user") for item in values["dream_sources"]
+    ):
+        raise MemoryStoreError("Invalid dreaming sources.")
     values["previous"] = tuple(
         MemoryRevision(
             revision=item["revision"],
@@ -308,39 +357,117 @@ def _entry(raw: dict[str, Any]) -> PersonalMemory:
         for item in values.get("previous", [])
     )
     entry = PersonalMemory(**values)
+    if entry.change is not None:
+        if entry.state not in ("candidate", "archived") or not entry.replaces_id:
+            raise MemoryStoreError("A knowledge change must await review of an existing memory.")
+        _validate_change(entry.change, entry.replaces_id, entry.replaces_revision)
     if entry.state not in ("candidate", "active", "archived", "stale") or entry.revision < 1:
         raise MemoryStoreError("Invalid memory revision or state.")
     if len(entry.previous) > 5:
         raise MemoryStoreError("Too many memory revisions.")
+    if any(type(revision) is not int or not 1 <= revision < entry.revision for revision in entry.rejected_revisions):
+        raise MemoryStoreError("Invalid rejected memory revision.")
+    if entry.knowledge_draft is not None:
+        if entry.state not in ("candidate", "archived") or entry.draft.knowledge_ref is not None:
+            raise MemoryStoreError("Invalid pending knowledge page.")
+        knowledge.section(entry.knowledge_draft.markdown, entry.knowledge_draft.section_id)
+    if entry.draft.knowledge_ref is not None and entry.draft.knowledge_ref.document_id != entry.id:
+        raise MemoryStoreError("A knowledge page must belong to its method.")
     return entry
 
 
-def render_memory(memory: PersonalMemory, terms: tuple[str, ...] = ()) -> str:
+def _validate_change(change: KnowledgeChange, target_id: str, revision: int) -> None:
+    if (
+        change.action not in ("revise", "link", "repair", "retire")
+        or not isinstance(change.reason, str)
+        or not 1 <= len(change.reason.strip()) <= 300
+        or not 1 <= len(change.checked) <= MAX_BATCH
+        or any(not isinstance(mid, str) or type(v) is not int or v < 1 for mid, v in change.checked)
+        or len(dict(change.checked)) != len(change.checked)
+        or (target_id, revision) not in change.checked
+        or (
+            change.observed_file != ""
+            and change.observed_file != "unavailable"
+            and not re.fullmatch("[a-f0-9]{64}", change.observed_file)
+        )
+    ):
+        raise MemoryStoreError("A knowledge change needs a reason and exact source versions.")
+
+
+def render_memory(memory: PersonalMemory, terms: tuple[str, ...] = (), *, full: bool = True) -> str:
     draft = memory.draft
-    return json.dumps(
-        {
-            "id": memory.id,
-            "revision": memory.revision,
-            "state": memory.state,
-            "review_reason": memory.review_reason,
-            "updated_at": memory.updated_at,
-            "kind": draft.kind,
-            "title": draft.title,
-            "memory": draft.content,
-            "when_to_use": draft.when_to_use,
-            "reconsider_when": draft.reconsider_when,
-            "scope": "workdir" if draft.workspace else "personal",
-            "source": asdict(memory.source),
-            "retired_by": asdict(memory.retired_by) if memory.retired_by else None,
-            "matched_terms": terms,
-            "topics": draft.topics,
-            "aliases": draft.aliases,
-            "use": draft.use,
-            "follow_up": asdict(draft.follow_up) if draft.follow_up else None,
-            "relations": [asdict(relation) for relation in draft.relations],
-        },
-        ensure_ascii=False,
+    row: dict[str, Any] = {
+        "id": memory.id,
+        "revision": memory.revision,
+        "state": memory.state,
+        "kind": draft.kind,
+        "title": draft.title,
+        "memory": draft.content if full else focused_advice(draft, terms),
+        "when_to_use": draft.when_to_use,
+        "reconsider_when": draft.reconsider_when,
+        "scope": "workdir" if draft.workspace else "personal",
+    }
+    if draft.follow_up is not None:
+        row["follow_up"] = asdict(draft.follow_up)
+    if draft.knowledge_ref is not None:
+        row["knowledge_ref"] = {
+            "document_id": draft.knowledge_ref.document_id,
+            "revision": draft.knowledge_ref.revision,
+            "section_id": draft.knowledge_ref.section_id,
+        }
+    if full:
+        if draft.file_source:
+            row["file_source"] = asdict(draft.file_source)
+        row.update(
+            {
+                "review_reason": memory.review_reason,
+                "updated_at": memory.updated_at,
+                "source": asdict(memory.source),
+                "retired_by": asdict(memory.retired_by) if memory.retired_by else None,
+                "matched_terms": terms,
+                "topics": draft.topics,
+                "aliases": draft.aliases,
+                "use": draft.use,
+                "follow_up": asdict(draft.follow_up) if draft.follow_up else None,
+                "relations": [asdict(relation, dict_factory=knowledge.catalog_fields) for relation in draft.relations],
+            }
+        )
+        if memory.change:
+            row["proposed_change"] = asdict(memory.change)
+    return json.dumps(row, ensure_ascii=False)
+
+
+def render_recall(memory: PersonalMemory, match: MemoryMatch) -> str:
+    """Use compact advice on automatic paths and full evidence for deliberate lookup."""
+    rendered = render_memory(memory, match.terms, full=match.layer == "L3")
+    boundaries = (
+        [
+            {"id": rel.memory_id, "revision": rel.revision, "reason": rel.reason}
+            for rel in memory.draft.relations
+            if rel.kind == "exception"
+        ][:2]
+        if match.layer in ("L1", "L2") and match.terms
+        else []
     )
+    if not match.via_memory_id and not match.section_content and not boundaries:
+        return rendered
+    row = json.loads(rendered)
+    if boundaries:
+        row["conditional_exceptions"] = boundaries
+    if match.via_memory_id:
+        row["via_memory_id"] = match.via_memory_id
+    if match.section_content:
+        row["knowledge_section"] = match.section_content
+    return json.dumps(row, ensure_ascii=False)
+
+
+def _delivery_detail(match: MemoryMatch) -> str:
+    routes = [*match.routes]
+    if match.via_memory_id:
+        routes.append(f"via {match.via_memory_id}")
+    if match.section_delivered:
+        routes.append(f"section {match.section_id}")
+    return match.layer + ": " + ", ".join(routes)
 
 
 def _recall(item: dict) -> MemoryRecall:
@@ -356,6 +483,9 @@ def _recall(item: dict) -> MemoryRecall:
                 m.get("layer", "L1"),
                 m.get("context_key", ""),
                 m.get("delivered", True),
+                m.get("via_memory_id", ""),
+                m.get("section_id", ""),
+                m.get("section_delivered", False),
             )
             for m in item["matches"]
         ),
@@ -371,6 +501,10 @@ def _recall(item: dict) -> MemoryRecall:
         or m.revision < 1
         or not isinstance(m.context_key, str)
         or type(m.delivered) is not bool
+        or not isinstance(m.via_memory_id, str)
+        or not isinstance(m.section_id, str)
+        or type(m.section_delivered) is not bool
+        or (m.section_delivered and not m.section_id)
         or (m.context_key and not re.fullmatch(r"[a-f0-9]{24}", m.context_key))
         for m in result.matches
     ):
@@ -381,6 +515,7 @@ def _recall(item: dict) -> MemoryRecall:
 class PersonalMemoryStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path if path is not None else get_platform().config_dir / "personal-memory.json"
+        self._version = STORE_VERSION
         self._retriever = MemoryRetriever()
         self._review_retriever = MemoryRetriever()
         self._read_lock = RLock()
@@ -494,7 +629,7 @@ class PersonalMemoryStore:
                     "version": 1,
                     "catalog_generation": catalog_generation,
                     "generation": state.generation,
-                    "recalls": [asdict(r) for r in state.recalls],
+                    "recalls": [asdict(r, dict_factory=knowledge.catalog_fields) for r in state.recalls],
                     "activity": [asdict(a) for a in state.activity],
                     "activity_sequence": state.activity_sequence,
                     "uses": [asdict(u) for u in state.uses],
@@ -562,6 +697,7 @@ class PersonalMemoryStore:
             self._signature = None
             self._proposals = ()
             if error.errno in (errno.ENOENT, errno.ENOTDIR):
+                self._version = STORE_VERSION
                 return MemorySnapshot()
             raise MemoryStoreError("The personal memory file could not be read safely.") from error
         if len(raw) > MAX_BYTES:
@@ -570,14 +706,23 @@ class PersonalMemoryStore:
             data = json.loads(raw)
             if (
                 type(data["version"]) is not int
-                or data["version"] not in (1, 2, 3, STORE_VERSION, _VERSION_WITH_PROPOSALS)
+                or data["version"]
+                not in (
+                    1,
+                    2,
+                    3,
+                    STORE_VERSION,
+                    _VERSION_WITH_PROPOSALS,
+                    _VERSION_WITH_KNOWLEDGE,
+                    _VERSION_WITH_DREAMING,
+                )
                 or data["mode"] not in ("auto", "manual", "off")
             ):
                 raise MemoryStoreError("Unknown personal memory format.")
             entries = tuple(_entry(item) for item in data["entries"])
             proposals = (
-                tuple(_proposal(item) for item in data["proposals"])
-                if data["version"] == _VERSION_WITH_PROPOSALS
+                tuple(_proposal(item) for item in data.get("proposals", ()))
+                if data["version"] >= _VERSION_WITH_PROPOSALS
                 else ()
             )
             if len({item.id for item in proposals}) != len(proposals):
@@ -594,6 +739,9 @@ class PersonalMemoryStore:
             if type(auto_save) is not bool:
                 raise MemoryStoreError("Invalid automatic memory setting.")
             notifications = data.get("buddy_notifications", False)
+            dreaming = data.get("dreaming", False)
+            if type(dreaming) is not bool:
+                raise MemoryStoreError("Invalid background dreaming setting.")
             if type(notifications) is not bool:
                 raise MemoryStoreError("Invalid memory notification setting.")
             recent = tuple(_activity(item) for item in data.get("activity", ()))
@@ -607,10 +755,20 @@ class PersonalMemoryStore:
             ):
                 raise MemoryStoreError("Invalid memory activity sequence.")
             self._snapshot = MemorySnapshot(
-                data["mode"], data["capture"], entries, recalls, generation, auto_save, notifications, recent, sequence
+                data["mode"],
+                data["capture"],
+                entries,
+                recalls,
+                generation,
+                auto_save,
+                notifications,
+                recent,
+                sequence,
+                dreaming=dreaming,
             )
             self._snapshot = lifecycle.restore(self._snapshot, data)
             self._proposals = proposals
+            self._version = data["version"]
             self._signature = signature
             return self._snapshot
         except (ValueError, TypeError, KeyError, RecursionError) as error:
@@ -676,6 +834,19 @@ class PersonalMemoryStore:
             after = edit(before)
             if after == before and proposals == self._proposals:
                 return after
+            pages: list[tuple[KnowledgeSectionRef, bytes]] = []
+            entries = []
+            for entry in after.entries:
+                draft_page = entry.knowledge_draft
+                if entry.state == "active" and draft_page is not None:
+                    ref, payload = knowledge.prepare(
+                        entry.id, entry.revision, draft_page.section_id, draft_page.markdown
+                    )
+                    pages.append((ref, payload))
+                    entry = replace(entry, draft=replace(entry.draft, knowledge_ref=ref), knowledge_draft=None)
+                entries.append(entry)
+            if pages:
+                after = replace(after, entries=tuple(entries))
             after = replace(
                 activity.record_changes(before, after, actor=actor, session_id=session_id, turn_id=turn_id),
                 generation=before.generation + 1,
@@ -720,7 +891,9 @@ class PersonalMemoryStore:
                     if ids or after.review_notice.archived_candidates
                     else None,
                 )
-            return self._commit_catalog(before, after, proposals=proposals, require_journal=require_journal)
+            return self._commit_catalog(
+                before, after, proposals=proposals, require_journal=require_journal, pages=pages
+            )
 
     def _commit_catalog(
         self,
@@ -729,6 +902,7 @@ class PersonalMemoryStore:
         *,
         proposals: tuple[PendingConsent, ...] | None = None,
         require_journal: bool = False,
+        pages: list[tuple[KnowledgeSectionRef, bytes]] | None = None,
     ) -> MemorySnapshot:
         pending_count = sum(event.sequence > before.activity_sequence for event in after.activity)
         if after.activity_sequence - before.activity_sequence != pending_count:
@@ -741,13 +915,36 @@ class PersonalMemoryStore:
             raise MemoryStoreError(str(error)) from error
         waiting = self._proposals if proposals is None else proposals
         # Older versions must refuse a catalog with pending consent rather than erase it on their next write.
-        document = {"version": STORE_VERSION, **asdict(after)}
+        document = {"version": STORE_VERSION, **asdict(after, dict_factory=knowledge.catalog_fields)}
         if waiting:
-            document.update(version=_VERSION_WITH_PROPOSALS, proposals=[asdict(item) for item in waiting])
+            document.update(
+                version=_VERSION_WITH_PROPOSALS,
+                proposals=[asdict(item, dict_factory=knowledge.catalog_fields) for item in waiting],
+            )
+        if self._version == _VERSION_WITH_KNOWLEDGE or any(
+            item.knowledge_draft is not None
+            or item.draft.knowledge_ref is not None
+            or item.rejected_revisions
+            or any(not relation.requires_current for relation in item.draft.relations)
+            for item in after.entries
+        ):
+            document["version"] = _VERSION_WITH_KNOWLEDGE
+        if self._version == _VERSION_WITH_DREAMING or after.dreaming or any(e.dream_sources for e in after.entries):
+            document["version"] = _VERSION_WITH_DREAMING
         payload = json.dumps(document, ensure_ascii=True, indent=2) + "\n"
         if len(payload.encode("utf-8")) > MAX_BYTES:
             raise MemoryStoreError("Memory catalog exceeds the integrity limit; archive it before continuing.")
-        atomic_write_owner_only_text(self.path, payload)
+        written = []
+        try:
+            for ref, body in pages or ():
+                knowledge.write(self.path, ref, body)
+                written.append(ref)
+            atomic_write_owner_only_text(self.path, payload)
+        except OSError:
+            for ref in written:
+                with suppress(OSError):
+                    knowledge.remove_version(self.path, ref)
+            raise
         # Do not associate 'after' with a fresh path stat: a different writer
         # might already own that file. The next secure read supplies both.
         with self._read_lock:
@@ -869,6 +1066,11 @@ class PersonalMemoryStore:
             )
         )
 
+    def set_dreaming(self, enabled: bool) -> MemorySnapshot:
+        if type(enabled) is not bool:
+            raise MemoryStoreError("Invalid background dreaming setting.")
+        return self._update(lambda state: replace(state, dreaming=enabled))
+
     def maintain(self, *, workspace: str | None = None, notify: bool = True) -> MemorySnapshot:
         now = datetime.now(UTC)
         key = workspace_key(workspace) if workspace is not None else None
@@ -901,15 +1103,28 @@ class PersonalMemoryStore:
         return self._update(lambda state: replace(state, buddy_notifications=enabled))
 
     @staticmethod
-    def _validate_relations(state: MemorySnapshot, draft: MemoryDraft, memory_id: str = "") -> None:
+    def _validate_relations(
+        state: MemorySnapshot, draft: MemoryDraft, memory_id: str = "", *, allow_historical: bool = False
+    ) -> None:
+        if draft.file_source and not knowledge.file_current(draft.workspace, draft.file_source):
+            raise MemoryStoreError("The bound project file changed. Check it again before publishing this method.")
         entries = {entry.id: entry for entry in state.entries}
         for relation in draft.relations:
-            target = PersonalMemoryStore._find(state, relation.memory_id, relation.revision)
+            historical = allow_historical and not relation.requires_current
+            target = (
+                entries.get(relation.memory_id)
+                if historical
+                else PersonalMemoryStore._find(state, relation.memory_id, relation.revision)
+            )
+            if target is None:
+                raise MemoryStoreError("A source memory has been forgotten.")
             if target.id == memory_id or target.state == "candidate":
                 raise MemoryStoreError("Relations need a different, reviewed source memory.")
             if target.draft.workspace and target.draft.workspace != draft.workspace:
                 raise MemoryStoreError("A relation cannot widen a project's private scope.")
-            if relation.kind != "merged_from" and target.state != "active":
+            if (not historical and relation.kind != "merged_from" and target.state != "active") or (
+                historical and (target.review_reason == "incorrect" or relation.revision in target.rejected_revisions)
+            ):
                 raise MemoryStoreError("Related evidence must refer to active source memories.")
             if relation.kind not in ("derived_from", "merged_from"):
                 continue
@@ -931,7 +1146,7 @@ class PersonalMemoryStore:
     def evidence_current(
         entry: PersonalMemory, entries: tuple[PersonalMemory, ...] | dict[str, PersonalMemory]
     ) -> bool:
-        if not entry.draft.relations:
+        if not entry.draft.relations and not entry.draft.file_source:
             return True
         by_id = entries if isinstance(entries, dict) else {item.id: item for item in entries}
         pending, seen = [entry], set()
@@ -940,17 +1155,44 @@ class PersonalMemoryStore:
             if current.id in seen:
                 continue
             seen.add(current.id)
+            if current.draft.file_source and not knowledge.file_current(
+                current.draft.workspace, current.draft.file_source
+            ):
+                return False
             for relation in current.draft.relations:
                 parent = by_id.get(relation.memory_id)
                 if (
                     parent is None
-                    or parent.revision != relation.revision
                     or parent.state == "candidate"
-                    or (relation.kind != "merged_from" and parent.state != "active")
+                    or (parent.draft.workspace and parent.draft.workspace != current.draft.workspace)
+                ):
+                    return False
+                if not relation.requires_current:
+                    if parent.review_reason == "incorrect" or relation.revision in parent.rejected_revisions:
+                        return False
+                    continue
+                if parent.revision != relation.revision or (
+                    relation.kind != "merged_from" and parent.state != "active"
                 ):
                     return False
                 pending.append(parent)
         return True
+
+    def knowledge_page(self, memory_id: str, revision: int) -> str:
+        """Open the manager's preview for the selected memory revision."""
+        entry = self._find(self.load(), memory_id, revision)
+        if entry.knowledge_draft is not None:
+            return entry.knowledge_draft.markdown
+        ref = entry.draft.knowledge_ref
+        if ref is None:
+            raise MemoryStoreError("This memory has no knowledge page.")
+        try:
+            return knowledge.read(self.path, ref)
+        except (OSError, ValueError) as error:
+            raise MemoryStoreError(
+                "The approved knowledge page is unavailable. Review the method before using the page.",
+                code="memory_knowledge_unavailable",
+            ) from error
 
     @classmethod
     def advice_current(
@@ -995,22 +1237,40 @@ class PersonalMemoryStore:
             actor = "user" if outcome != "applied" and source is not None and source.role == "user" else "agent"
             if outcome in ("helpful", "incorrect") and actor != "user":
                 raise MemoryStoreError("User feedback needs the user's evidence.")
-            if outcome == "applied" and (
-                not receipt
-                or receipt.turn_id != actual_turn
-                or not any(m.memory_id == memory_id and m.revision == revision for m in receipt.provided)
-            ):
+            current = (
+                next((m for m in receipt.provided if (m.memory_id, m.revision) == (memory_id, revision)), None)
+                if receipt and receipt.turn_id == actual_turn
+                else None
+            )
+            previous = None
+            if current is None and actor == "user" and actual_turn:
+                previous = next(
+                    (
+                        a
+                        for a in reversed(state.activity)
+                        if a.action == "provided"
+                        and (a.session_id, a.turn_id, a.memory_id, a.revision)
+                        == (session_id, actual_turn, memory_id, revision)
+                    ),
+                    None,
+                )
+            if outcome == "applied" and current is None:
                 raise MemoryStoreError("Only a memory provided in this turn can be reported as applied.")
-            if outcome == "not_applicable":
-                if (
-                    receipt is None
-                    or receipt.turn_id != actual_turn
-                    or not any(m.memory_id == memory_id and m.revision == revision for m in receipt.provided)
-                ):
-                    raise MemoryStoreError("There is no current-turn recall to exclude.")
+            if current is None and previous is None:
+                if outcome == "not_applicable" or (outcome == "helpful" and workspace is not None):
+                    raise MemoryStoreError("That memory version was not provided in the selected turn.")
+                if outcome == "helpful":
+                    # An endorsement from the library can exist without a delivery.
+                    actual_turn = ""
+            if outcome == "not_applicable" and receipt is not None and current is not None:
                 revised = replace(receipt, excluded_ids=tuple(dict.fromkeys((*receipt.excluded_ids, memory_id))))
                 state = replace(state, recalls=tuple(revised if r is receipt else r for r in state.recalls))
             if outcome == "incorrect" and entry.state == "active":
+                used_as_history = any(
+                    not relation.requires_current and (relation.memory_id, relation.revision) == (entry.id, revision)
+                    for method in state.entries
+                    for relation in method.draft.relations
+                )
                 paused = replace(
                     entry,
                     state="archived",
@@ -1018,6 +1278,9 @@ class PersonalMemoryStore:
                     updated_at=_now(),
                     retired_by=source,
                     review_reason="incorrect",
+                    rejected_revisions=(*entry.rejected_revisions, revision)
+                    if used_as_history
+                    else entry.rejected_revisions,
                 )
                 state = replace(state, entries=tuple(paused if e.id == entry.id else e for e in state.entries))
             if any(
@@ -1031,12 +1294,8 @@ class PersonalMemoryStore:
                 for a in state.activity
             ):
                 return state
-            if (
-                actor == "user"
-                and outcome in ("not_applicable", "helpful")
-                and receipt
-                and receipt.turn_id == actual_turn
-            ):
+            context_key = current.context_key if current else previous.context_key if previous else ""
+            if actor == "user" and outcome in ("not_applicable", "helpful"):
                 state = lifecycle.record_feedback(
                     state,
                     memory_id,
@@ -1044,10 +1303,7 @@ class PersonalMemoryStore:
                     outcome,
                     session_id,
                     actual_turn,
-                    context_key=next(
-                        (m.context_key for m in receipt.matches if m.memory_id == memory_id and m.revision == revision),
-                        "",
-                    ),
+                    context_key=context_key,
                 )
             return activity.record(
                 state,
@@ -1059,6 +1315,7 @@ class PersonalMemoryStore:
                 actor=actor,
                 detail=reason,
                 source=source,
+                context_key=context_key,
             )
 
         return self._update(edit) if outcome == "incorrect" else self._update_receipts(edit)
@@ -1168,16 +1425,63 @@ class PersonalMemoryStore:
         replaces_id: str = "",
         replaces_revision: int = 0,
         request_workspace: str | None = None,
-        authorization: Literal["manual", "request", "capture", "summary", "consent"] = "manual",
+        authorization: Literal["manual", "request", "capture", "summary", "consent", "dream"] = "manual",
         confirmed_proposal: PendingConsent | None = None,
         reviewed: tuple[tuple[str, int], ...] | None = None,
         turn_id: str = "",
         reopen: bool = False,
+        knowledge_draft: KnowledgePageDraft | None = None,
+        dream_sources: tuple[MemorySource, ...] = (),
+        manual_dream: bool = False,
+        change: KnowledgeChange | None = None,
     ) -> PersonalMemory:
         _validate_draft(draft)
+        if change is not None:
+            if not candidate or not replaces_id or memory_id:
+                raise MemoryStoreError("Review this change before applying it to the original memory.")
+            _validate_change(change, replaces_id, replaces_revision)
+        if knowledge_draft is not None:
+            chats = {s.session_id for s in dream_sources if s.session_id and s.role in ("tool", "user")}
+            if (
+                not candidate
+                or draft.kind != "lesson"
+                or not (draft.relations or change or (authorization == "dream" and len(chats) >= 2))
+                or draft.knowledge_ref is not None
+            ):
+                raise MemoryStoreError("Propose a lesson from reviewed memories before attaching a page.")
+            try:
+                citations = "\n".join(f"- `{link.memory_id}@{link.revision}`" for link in draft.relations)
+                if authorization == "dream":
+                    citations = "\n".join(
+                        filter(
+                            None,
+                            (citations, *(f"- `{s.session_id}/{s.item_id}`" for s in dream_sources if s.session_id)),
+                        )
+                    )
+                if change and change.action in ("revise", "repair"):
+                    citations += f"\n- `{replaces_id}@{replaces_revision}`"
+                body = knowledge_draft.markdown.partition(_PAGE_SOURCES)[0].strip()
+                markdown = f"{body}{_PAGE_SOURCES}{citations}\n"
+                knowledge.section(markdown, knowledge_draft.section_id)
+                knowledge_draft = replace(knowledge_draft, markdown=markdown)
+            except ValueError as error:
+                raise MemoryStoreError(str(error)) from error
         if candidate and not draft.when_to_use.strip():
             raise MemoryStoreError("Suggestions need a future situation where the memory is useful.")
         _source(asdict(source))
+        if authorization == "dream":
+            if not candidate or memory_id or not 1 <= len(dream_sources) <= 6 or dream_sources[0] != source:
+                raise MemoryStoreError("Dreaming can only propose a sourced candidate.")
+            for citation in dream_sources:
+                _source(asdict(citation))
+                if (
+                    not citation.item_id
+                    or not citation.quote
+                    or citation.role not in ("user", "assistant", "tool", "memory")
+                ):
+                    raise MemoryStoreError("Missing dream evidence.")
+        elif dream_sources:
+            raise MemoryStoreError("Unexpected dream evidence.")
         draft = replace(
             draft,
             title=draft.title.strip(),
@@ -1192,6 +1496,72 @@ class PersonalMemoryStore:
 
         def edit(state: MemorySnapshot) -> MemorySnapshot:
             nonlocal saved, draft
+            if authorization == "dream" and (state.mode == "off" or not (manual_dream or state.dreaming)):
+                raise MemoryStoreError("Background dreaming is disabled.", code="memory_dream_disabled")
+            related_candidates: tuple[str, ...] = ()
+            if change:
+                versions = {e.id: e.revision for e in state.entries}
+                alternate = []
+                stale = set()
+                for item in state.entries:
+                    prior = item.change
+                    if not prior or item.replaces_id != replaces_id:
+                        continue
+                    if item.state == "candidate":
+                        alternate.append(item.id)
+                        if any(versions.get(mid) != v for mid, v in prior.checked) or (
+                            change.observed_file and prior.observed_file and change.observed_file != prior.observed_file
+                        ):
+                            stale.add(item.id)
+                    if (
+                        item.replaces_revision == replaces_revision
+                        and prior.action == change.action
+                        and prior.checked == change.checked
+                        and prior.observed_file == change.observed_file
+                        and (
+                            (
+                                change.action == "link"
+                                and {(r.memory_id, r.revision, r.kind) for r in item.draft.relations}
+                                == {(r.memory_id, r.revision, r.kind) for r in draft.relations}
+                            )
+                            or (item.dream_sources == dream_sources and item.draft == draft)
+                        )
+                    ):
+                        saved = item
+                        return state
+                related_candidates = tuple(alternate)
+                if stale:
+                    state = replace(
+                        state,
+                        entries=tuple(
+                            replace(e, state="archived", revision=e.revision + 1, updated_at=_now())
+                            if e.id in stale
+                            else e
+                            for e in state.entries
+                        ),
+                    )
+            if authorization == "dream":
+                # Retrying after a crash, or reading a fork, must not reword an already reviewed claim.
+                evidence = {(s.item_id, s.quote) for s in dream_sources}
+                for item in state.entries:
+                    if (
+                        (item.draft.kind, item.draft.workspace) == (draft.kind, draft.workspace)
+                        and item.change == change
+                        and ({(s.item_id, s.quote) for s in item.dream_sources} == evidence)
+                    ):
+                        saved = item
+                        return state
+                if replaces_id:
+                    target = self._find(state, replaces_id, replaces_revision)
+                    if (
+                        (
+                            target.state != "active"
+                            and not (change and change.action in ("repair", "retire") and target.state == "stale")
+                        )
+                        or target.draft.workspace != draft.workspace
+                        or not any(s.role == "memory" and s.item_id == replaces_id for s in dream_sources)
+                    ):
+                        raise MemoryStoreError("A background correction needs an active source in the same scope.")
             if reviewed:
                 current = {entry.id: entry.revision for entry in state.entries}
                 if any(current.get(memory_id_) != revision_ for memory_id_, revision_ in reviewed):
@@ -1204,7 +1574,14 @@ class PersonalMemoryStore:
                 and not any(e.id in (memory_id, replaces_id) and e.draft.use == "always" for e in state.entries)
             ):
                 raise MemoryStoreError("Always-available preferences require an explicit user choice.")
-            self._validate_relations(state, draft, memory_id)
+            if change:
+                self._check_change(state, change, replaces_id, draft)
+            self._validate_relations(
+                state,
+                draft,
+                memory_id or replaces_id,
+                allow_historical=change is not None or (not candidate and bool(memory_id)),
+            )
             if authorization == "summary":
                 if not candidate or memory_id or replaces_id or draft.workspace or not source.item_id:
                     raise MemoryStoreError("Summary memories must be sourced personal suggestions, without overwrites.")
@@ -1231,11 +1608,15 @@ class PersonalMemoryStore:
                 and not (state.auto_save and draft.kind == "preference" and source.role == "user")
             ):
                 raise MemoryStoreError("This memory needs review before activation.")
-            if candidate and (state.mode == "off" or (not state.capture and authorization != "request")):
+            if candidate and (state.mode == "off" or (not state.capture and authorization not in ("request", "dream"))):
                 raise MemoryStoreError("Memory suggestions are disabled.")
             if candidate and memory_id:
                 raise MemoryStoreError("Suggestions cannot overwrite a memory.")
             old = self._find(state, memory_id, revision) if memory_id else None
+            if old and old.change:
+                raise MemoryStoreError("Review or discard this proposed operation before editing the memory.")
+            if draft.knowledge_ref is not None and (old is None or draft.knowledge_ref != old.draft.knowledge_ref):
+                raise MemoryStoreError("Use an approved method proposal to attach a knowledge page.")
             if authorization == "capture" and old is not None and old.state == "archived":
                 raise MemoryStoreError("A paused memory cannot be changed automatically.")
             target = self._find(state, replaces_id, replaces_revision) if replaces_id else None
@@ -1262,14 +1643,34 @@ class PersonalMemoryStore:
                     # Chat corrections keep the existing audience. Explicit scope
                     # changes remain available in the library editor.
                     draft = replace(draft, workspace=subject.draft.workspace)
+            if old is not None and old.draft.knowledge_ref is not None:
+                unchanged = (
+                    all(
+                        current == previous
+                        for current, previous in (
+                            (draft.content, old.draft.content),
+                            (draft.when_to_use, old.draft.when_to_use),
+                            (draft.reconsider_when, old.draft.reconsider_when),
+                            (draft.workspace, old.draft.workspace),
+                            (draft.kind, old.draft.kind),
+                        )
+                    )
+                    and all(r in draft.relations for r in old.draft.relations)
+                    and all(r in old.draft.relations or r.kind in ("supports", "exception") for r in draft.relations)
+                )
+                draft = replace(draft, knowledge_ref=old.draft.knowledge_ref if unchanged else None)
             if target is not None and target.state == "candidate":
                 raise MemoryStoreError("Review a suggestion before proposing a correction to it.")
             if old is not None and old.draft == draft and not (old.state == "stale" and authorization == "request"):
                 saved = old
                 return state
-            if authorization != "manual" and any(
-                item.state == "archived" and item.id != memory_id and _same_fact(item.draft, draft)
-                for item in state.entries
+            if (
+                authorization != "manual"
+                and not change
+                and any(
+                    item.state == "archived" and item.id != memory_id and _same_fact(item.draft, draft)
+                    for item in state.entries
+                )
             ):
                 raise MemoryStoreError(
                     "This memory was paused. Restore it in /memory instead of creating a duplicate.",
@@ -1286,6 +1687,7 @@ class PersonalMemoryStore:
                         item
                         for item in state.entries
                         if _same_fact(item.draft, draft)
+                        and item.id not in related_candidates
                         and item.id not in merge_sources
                         and item.state != "archived"
                         and item.replaces_id == replaces_id
@@ -1300,13 +1702,25 @@ class PersonalMemoryStore:
                         existing.draft.relations,
                         existing.draft.aliases,
                         existing.draft.topics,
-                    ) != (draft.use, draft.follow_up, draft.relations, draft.aliases, draft.topics):
+                        existing.knowledge_draft,
+                        existing.draft.file_source,
+                    ) != (
+                        draft.use,
+                        draft.follow_up,
+                        draft.relations,
+                        draft.aliases,
+                        draft.topics,
+                        knowledge_draft,
+                        draft.file_source,
+                    ):
                         raise MemoryStoreError(
                             f"This fact already exists: {existing.id} (revision {existing.revision}). "
                             "Update that memory by ID and revision to change its metadata.",
                             code="memory_duplicate",
                         )
                     if not candidate and existing.state == "candidate":
+                        if existing.knowledge_draft is not None:
+                            raise MemoryStoreError("Review the method and its page in /memory before activation.")
                         if existing.draft.relations and all(r.kind == "merged_from" for r in existing.draft.relations):
                             raise MemoryStoreError(
                                 "Confirm the merge proposal in /memory or organize_memory; saving a duplicate cannot retire its sources."
@@ -1325,6 +1739,7 @@ class PersonalMemoryStore:
                 draft,
                 memory_id,
                 replaces_id,
+                *related_candidates,
                 *(
                     {r.memory_id for r in draft.relations}
                     if candidate and draft.relations and all(r.kind == "merged_from" for r in draft.relations)
@@ -1333,11 +1748,19 @@ class PersonalMemoryStore:
                 include_candidates=candidate or bool(old and old.state == "candidate"),
             )
             if authorization != "manual" and not memory_id and not replaces_id:
-                similar = self._review_retriever.near_duplicates(state.entries, draft)
+                similar = self._review_retriever.near_duplicates(
+                    state.entries, draft, compare_paused_conditions=authorization in ("capture", "summary", "dream")
+                )
                 if candidate and draft.relations and all(r.kind == "merged_from" for r in draft.relations):
                     similar = tuple(e for e in similar if e.id not in {r.memory_id for r in draft.relations})
                 if similar:
                     entry = similar[0]
+                    if entry.state == "archived":
+                        raise MemoryStoreError(
+                            f"A similar memory was paused: {entry.id} (revision {entry.revision}). "
+                            "Keep it paused unless the user chooses to restore it or there is a distinct use.",
+                            code="memory_paused",
+                        )
                     raise MemoryStoreError(
                         f"Lexically similar memory: {entry.id} (revision {entry.revision}). "
                         "Revise that ID, or describe the different situation in when_to_use before adding a separate memory.",
@@ -1363,6 +1786,10 @@ class PersonalMemoryStore:
                 review_reason=old.review_reason
                 if old and not (old.state == "stale" and authorization == "request")
                 else "",
+                knowledge_draft=knowledge_draft if old is None else old.knowledge_draft,
+                rejected_revisions=old.rejected_revisions if old else (),
+                dream_sources=old.dream_sources if old and old.source == source else dream_sources,
+                change=old.change if old else change,
             )
             if (
                 draft.kind == "lesson"
@@ -1385,6 +1812,67 @@ class PersonalMemoryStore:
         if saved is None:
             raise MemoryStoreError("The memory was not saved.")
         return saved
+
+    @classmethod
+    def _check_change(cls, state: MemorySnapshot, change: KnowledgeChange, target_id: str, draft: MemoryDraft) -> None:
+        catalog = {entry.id: entry for entry in state.entries}
+        for mid, revision in change.checked:
+            if mid not in catalog or catalog[mid].revision != revision:
+                raise MemoryStoreError(
+                    "A reviewed source changed. Review the new version before applying this proposal."
+                )
+        target = catalog[target_id]
+        if any(catalog[mid].draft.workspace not in ("", target.draft.workspace) for mid, _ in change.checked):
+            raise MemoryStoreError("A proposal cannot import another project's evidence.")
+        if target.state not in ("active", "stale") or target.draft.workspace != draft.workspace:
+            raise MemoryStoreError("The proposed change no longer matches the reviewed target.")
+        if (
+            change.action in ("repair", "retire")
+            and target.state != "stale"
+            and target.id not in lifecycle.condition_review_ids(state)
+            and not cls.sources_changed(target, catalog)
+        ):
+            raise MemoryStoreError("The reason for this repair no longer applies.")
+        if change.observed_file and (
+            not target.draft.file_source
+            or knowledge.observed_file(target.draft.workspace, target.draft.file_source) != change.observed_file
+        ):
+            raise MemoryStoreError(
+                "The bound file changed again after review. Inspect it before applying this proposal."
+            )
+        if change.action == "retire":
+            return
+        if change.action == "link" and (
+            replace(draft, relations=target.draft.relations, knowledge_ref=target.draft.knowledge_ref) != target.draft
+            or len(draft.relations) != len(target.draft.relations) + 1
+            or draft.relations[:-1] != target.draft.relations
+            or draft.relations[-1].kind not in ("supports", "exception")
+        ):
+            raise MemoryStoreError("A relationship proposal may add one edge to the unchanged target.")
+        if not cls.evidence_current(replace(target, draft=draft), catalog):
+            raise MemoryStoreError("The proposed method still relies on outdated evidence.")
+        # Revising the target would immediately invalidate any linked source that requires its old version.
+        pending = [r.memory_id for r in draft.relations if r.requires_current]
+        seen = set()
+        while pending:
+            mid = pending.pop()
+            if mid == target_id:
+                raise MemoryStoreError("The proposed link would make the method depend on its own revision.")
+            if mid not in seen:
+                seen.add(mid)
+                pending.extend(r.memory_id for r in catalog[mid].draft.relations if r.requires_current)
+
+    @classmethod
+    def sources_changed(cls, entry: PersonalMemory, catalog: dict[str, PersonalMemory]) -> bool:
+        return not cls.evidence_current(entry, catalog) or any(
+            not link.requires_current
+            and (
+                (parent := catalog.get(link.memory_id)) is None
+                or parent.revision != link.revision
+                or parent.state != "active"
+            )
+            for link in entry.draft.relations
+        )
 
     def rename(
         self,
@@ -1478,6 +1966,7 @@ class PersonalMemoryStore:
             source_ids = {r.memory_id for r in old.draft.relations if r.kind == "merged_from"}
             if (
                 status == "active"
+                and not old.replaces_id
                 and old.draft.relations
                 and all(r.kind == "merged_from" for r in old.draft.relations)
                 and (
@@ -1561,17 +2050,39 @@ class PersonalMemoryStore:
                 )
                 return replace(state, entries=entries)
             if status == "active" and old.replaces_id:
-                self._validate_relations(state, old.draft, old.replaces_id)
                 target = self._find(state, old.replaces_id, old.replaces_revision)
+                if old.change:
+                    self._check_change(state, old.change, target.id, old.draft)
+                    if old.change.action == "retire":
+                        retired = replace(
+                            target,
+                            state="archived",
+                            revision=target.revision + 1,
+                            updated_at=_now(),
+                            retired_by=confirmation,
+                            previous=_previous_revisions(target),
+                        )
+                        return replace(
+                            state,
+                            entries=tuple(retired if e.id == target.id else e for e in state.entries if e.id != old.id),
+                        )
+                self._validate_relations(state, old.draft, old.replaces_id, allow_historical=old.change is not None)
                 _check_active_overlap(state, old.draft, old.id, target.id)
                 accepted = replace(
                     target,
                     revision=target.revision + 1,
-                    draft=old.draft,
-                    source=old.source,
+                    draft=replace(old.draft, knowledge_ref=target.draft.knowledge_ref)
+                    if old.change and old.change.action == "link"
+                    else old.draft,
+                    source=target.source if old.change and old.change.action == "link" else old.source,
+                    dream_sources=target.dream_sources
+                    if old.change and old.change.action == "link"
+                    else old.dream_sources,
                     updated_at=_now(),
                     state="active",
                     retired_by=None,
+                    review_reason="",
+                    knowledge_draft=old.knowledge_draft,
                     previous=(
                         *target.previous,
                         MemoryRevision(
@@ -1586,7 +2097,7 @@ class PersonalMemoryStore:
                     state, entries=(*(item for item in state.entries if item.id not in (old.id, target.id)), accepted)
                 )
             if status == "active":
-                self._validate_relations(state, old.draft, old.id)
+                self._validate_relations(state, old.draft, old.id, allow_historical=old.draft.knowledge_ref is not None)
                 _check_active_overlap(state, old.draft, old.id)
                 if old.state == "stale":
                     state = replace(state, uses=tuple(u for u in state.uses if u.memory_id != old.id))
@@ -1694,6 +2205,7 @@ class PersonalMemoryStore:
                 e.id
                 for e in state.entries
                 if e.replaces_id in removed
+                or (e.change and any(mid in removed for mid, _ in e.change.checked))
                 or any(r.memory_id in removed and r.kind in ("derived_from", "merged_from") for r in e.draft.relations)
             }
             if dependents <= removed:
@@ -1790,8 +2302,11 @@ class PersonalMemoryStore:
         layer: Literal["L1", "L2", "L3"] | None = None,
         alternatives: tuple[str, ...] = (),
         action_targets: tuple[str, ...] | None = None,
+        include_section: bool = False,
     ) -> tuple[tuple[PersonalMemory, MemoryMatch], ...]:
-        if state.mode == "off" or (automatic and state.mode != "auto"):
+        if state.mode == "off" or (
+            automatic and (state.mode != "auto" or requests_fixed_reply(context if layer == "L2" else query))
+        ):
             return ()
         searchable = (
             tuple(replace(e, state="active") if e.state == "stale" else e for e in state.entries)
@@ -1872,10 +2387,14 @@ class PersonalMemoryStore:
                 if r.memory_id in eligible_ids
                 and entries[r.memory_id].revision == r.revision
                 and r.kind in ("supports", "exception", "derived_from")
+                and (r.kind != "derived_from" or entries[match.memory_id].draft.knowledge_ref is None)
             }
-            for entry in state.entries:
-                if entry.id not in eligible_ids or entry.id in linked:
+            for mid in self._retriever.linked_entries(
+                searchable, tuple(match.memory_id for match in anchors[:3]), workspace
+            ):
+                if mid not in eligible_ids or mid in linked:
                     continue
+                entry = entries[mid]
                 links = tuple(
                     r
                     for r in entry.draft.relations
@@ -1888,36 +2407,67 @@ class PersonalMemoryStore:
             if linked:
                 decision = context if context and continues_previous_task(query) else query
                 terms = decision_terms("\n".join((decision, *alternatives)), automatic=automatic)
-                ranked = (
-                    *ranked,
-                    *(
-                        MemoryMatch(mid, entries[mid].revision, (), ("association",))
-                        for mid, exception in linked.items()
-                        if linked_to_decision(entries[mid].draft, terms, needs_corroboration=exception)
-                    ),
-                )
+                additions = []
+                direct_ids = {match.memory_id for match in ranked}
+                method_added = False
+                for mid, exception in linked.items():
+                    entry = entries[mid]
+                    if mid in direct_ids or not linked_to_decision(
+                        entry.draft,
+                        terms,
+                        needs_corroboration=exception or (automatic and entry.draft.knowledge_ref is not None),
+                    ):
+                        continue
+                    via = ""
+                    if entry.draft.knowledge_ref is not None:
+                        via = next(
+                            (
+                                match.memory_id
+                                for match in anchors[:3]
+                                if any(
+                                    link.kind == "derived_from"
+                                    and (link.memory_id, link.revision) == (match.memory_id, match.revision)
+                                    for link in entry.draft.relations
+                                )
+                            ),
+                            "",
+                        )
+                        if method_added or not via:
+                            continue
+                        method_added = True
+                    additions.append(MemoryMatch(mid, entry.revision, (), ("association",), via_memory_id=via))
+                ranked = (*ranked, *additions)
         selected: list[tuple[PersonalMemory, MemoryMatch]] = []
         seen: set[str] = set()
         size = 0
+        section_requested = include_section and not automatic
         for match in ranked:
             entry = entries[match.memory_id]
             if entry.id in seen or (exclude_versions and (entry.id, entry.revision) in exclude_versions):
                 continue
-            text_size = len(render_memory(entry, match.terms))
+            match = replace(
+                match,
+                context_key=query_context,
+                layer="L0"
+                if any(r in match.routes for r in ("standing", "follow_up"))
+                else (layer or ("L1" if automatic else "L3")),
+            )
+            text_size = len(render_recall(entry, match))
             if size + text_size > MAX_CONTEXT_CHARS:
                 continue
-            selected.append(
-                (
-                    entry,
-                    replace(
-                        match,
-                        context_key=query_context,
-                        layer="L0"
-                        if any(r in match.routes for r in ("standing", "follow_up"))
-                        else (layer or ("L1" if automatic else "L3")),
-                    ),
-                )
-            )
+            ref = entry.draft.knowledge_ref
+            if section_requested and ref is not None and entry.state == "active":
+                section_requested = False
+                try:
+                    chapter = knowledge.section(knowledge.read(self.path, ref), ref.section_id)
+                except OSError, ValueError:
+                    chapter = ""
+                if chapter:
+                    expanded = replace(match, section_id=ref.section_id, section_content=chapter)
+                    expanded_size = len(render_recall(entry, expanded))
+                    if size + expanded_size <= MAX_CONTEXT_CHARS:
+                        match, text_size = expanded, expanded_size
+            selected.append((entry, match))
             seen.add(entry.id)
             size += text_size
             if len(selected) == MAX_RECALLED:
@@ -1943,6 +2493,7 @@ class PersonalMemoryStore:
         defer_delivery: bool = False,
         alternatives: tuple[str, ...] = (),
         action_targets: tuple[str, ...] | None = None,
+        include_section: bool = False,
     ) -> tuple[tuple[PersonalMemory, MemoryMatch], ...]:
         workspace = workspace_key(workspace)
         state = self.load()
@@ -1975,6 +2526,7 @@ class PersonalMemoryStore:
                 exclude_versions=known_versions(state),
                 alternatives=alternatives,
                 action_targets=action_targets,
+                include_section=include_section,
             )
         if not state.entries and not any(item.session_id == session_id for item in state.recalls):
             return ()
@@ -2047,6 +2599,7 @@ class PersonalMemoryStore:
                 layer=layer,
                 alternatives=alternatives,
                 action_targets=action_targets,
+                include_section=include_section,
             )
             if not selected and fallback_query and fallback_query != query:
                 selected = self._select(
@@ -2058,6 +2611,7 @@ class PersonalMemoryStore:
                     session_id=session_id,
                     turn_id=turn_id,
                     layer=layer,
+                    include_section=include_section,
                 )
             if automatic and layer == "L2" and novel_only and not selected:
                 return current  # A concurrent correction invalidated admission.
@@ -2071,21 +2625,30 @@ class PersonalMemoryStore:
             )
             bounded = []
             size = 0
-            previously_provided = (
-                {(m.memory_id, m.revision) for m in previous.provided} if same_turn and previous else set()
+            previous_matches = (
+                {(m.memory_id, m.revision): m for m in previous.matches} if same_turn and previous else {}
             )
             for entry, match in selected:
-                length = len(render_memory(entry, match.terms))
+                length = len(render_recall(entry, match))
                 charge = 0 if automatic and (entry.id, entry.revision) in supplied_versions else length
+                if consumed + size + charge > MAX_TURN_CONTEXT_CHARS and match.section_content:
+                    match = replace(match, section_id="", section_content="")
+                    charge = len(render_recall(entry, match))
                 if consumed + size + charge > MAX_TURN_CONTEXT_CHARS:
                     continue
                 if entry.id not in supplied_ids and len(supplied_ids) >= MAX_TURN_RECALLED:
                     continue
+                prior = previous_matches.get((entry.id, entry.revision))
                 bounded.append(
                     (
                         entry,
                         replace(
-                            match, delivered=not defer_delivery or (entry.id, entry.revision) in previously_provided
+                            match,
+                            delivered=not defer_delivery or bool(prior and prior.delivered),
+                            section_id=match.section_id or (prior.section_id if prior else ""),
+                            section_delivered=bool(
+                                (not defer_delivery and match.section_content) or (prior and prior.section_delivered)
+                            ),
                         ),
                     )
                 )
@@ -2096,7 +2659,7 @@ class PersonalMemoryStore:
                     "Memory recall budget cannot fit these results; use the supplied memories or inspect an ID for a write."
                 )
             selected = tuple(bounded)
-            matches = tuple(match for _, match in selected)
+            matches = tuple(replace(match, section_content="") for _, match in selected)
             queries = (query if receipt_query is None else receipt_query)[:320]
             if (extend_record or automatic) and enabled and previous is not None and same_turn:
                 by_id = {match.memory_id: match for match in (*previous.matches, *matches)}
@@ -2134,16 +2697,23 @@ class PersonalMemoryStore:
                         session_id=session_id,
                         turn_id=turn_id,
                         actor="system",
-                        detail=match.layer + ": " + ", ".join(match.routes),
+                        detail=_delivery_detail(match),
+                        context_key=match.context_key,
                     )
-            if not selected and enabled:
+            if not selected and enabled and not (automatic and requests_fixed_reply(query)):
                 result = activity.record(result, "no_match", session_id=session_id, turn_id=turn_id, actor="system")
             return result
 
         self._update_receipts(record_selection)
         return selected
 
-    def confirm_delivery(self, session_id: str, turn_id: str, versions: set[tuple[str, int]]) -> MemorySnapshot:
+    def confirm_delivery(
+        self,
+        session_id: str,
+        turn_id: str,
+        versions: set[tuple[str, int]],
+        sections: set[tuple[str, int]] | None = None,
+    ) -> MemorySnapshot:
         """Promote only reservations still belonging to this request, once across retries."""
 
         def confirm(state: MemorySnapshot) -> MemorySnapshot:
@@ -2152,17 +2722,23 @@ class PersonalMemoryStore:
                 return state
             matches = []
             for match in recall.matches:
-                if not match.delivered and (match.memory_id, match.revision) in versions:
-                    match = replace(match, delivered=True)
+                version = (match.memory_id, match.revision)
+                section_arrived = bool(
+                    match.section_id and not match.section_delivered and sections and version in sections
+                )
+                first_delivery = not match.delivered and (version in versions or section_arrived)
+                if first_delivery or section_arrived:
+                    match = replace(match, delivered=True, section_delivered=match.section_delivered or section_arrived)
                     state = activity.record(
                         state,
-                        "provided",
+                        "provided" if first_delivery else "section_provided",
                         memory_id=match.memory_id,
                         revision=match.revision,
                         session_id=session_id,
                         turn_id=turn_id,
                         actor="system",
-                        detail=match.layer + ": " + ", ".join(match.routes),
+                        detail=_delivery_detail(match),
+                        context_key=match.context_key,
                     )
                 matches.append(match)
             return replace(

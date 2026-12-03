@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from functools import partial
 
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.events.personal_memory import PersonalMemoryChanged
+from chrys.foundation.events.personal_memory import PersonalMemoryChanged, PersonalMemoryTrace
 from chrys.foundation.models.personal_memory import MemoryDraft, MemorySource
 from chrys.foundation.models.turns import is_injected_message, opens_turn
 from chrys.foundation.trajectory.metadata import read_analytics_item_id
@@ -121,6 +121,17 @@ class PersonalMemorySummary:
                 )
                 if any(entry.id == saved.id for entry in before.entries):
                     continue
+                await self._bus.publish(
+                    PersonalMemoryTrace(
+                        kind="save_committed",
+                        session_id=self._session_id,
+                        opening_item_id=source.item_id,
+                        entries=1,
+                        outcome="new",
+                        state=saved.state,
+                        authorization="summary",
+                    )
+                )
                 snapshot = await asyncio.to_thread(self._store.load)
                 await self._bus.publish(
                     PersonalMemoryChanged(

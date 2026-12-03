@@ -130,7 +130,7 @@ def _bounded_context(text: str, budget: int) -> str:
     return text[:head] + marker + (text[-(low - head) :] if low > head else "")
 
 
-def _options(profile: ModelProfile) -> dict[str, Any]:
+def isolated_model_options(profile: ModelProfile) -> dict[str, Any]:
     """Keep model tuning, without inherited tools, remote work, or conversation handles."""
     options = sanitize_side_call_options({"model": profile.model_id, **(effective_chat_options(profile) or {})})
     blocked = {
@@ -184,7 +184,11 @@ async def answer_side_question(
         session_dir=session_dir,
     ) as client:
         response = await get_final_response(
-            client, messages, stream=profile.stream, options=_options(profile), timeout=profile.http_read_timeout
+            client,
+            messages,
+            stream=profile.stream,
+            options=isolated_model_options(profile),
+            timeout=profile.http_read_timeout,
         )
     answer = (response.text or "").strip()
     if not answer:

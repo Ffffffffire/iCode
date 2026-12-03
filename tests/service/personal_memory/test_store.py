@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from chrys.foundation.models.personal_memory import MemoryDraft, MemorySource
-from chrys.service.personal_memory.store import MAX_CONTEXT_CHARS, MemoryStoreError, PersonalMemoryStore, render_memory
+from chrys.service.personal_memory.store import MAX_CONTEXT_CHARS, MemoryStoreError, PersonalMemoryStore, render_recall
 
 
 def test_recall_excludes_candidates_other_projects_archived_and_unrelated(tmp_path: Path) -> None:
@@ -126,7 +126,7 @@ def test_no_match_does_not_create_store_and_large_matches_obey_context_budget(tm
         )
     matches = store.recall("report cache", str(tmp_path))
     assert 0 < len(matches) <= 5
-    assert sum(len(render_memory(entry, match.terms)) for entry, match in matches) <= MAX_CONTEXT_CHARS
+    assert sum(len(render_recall(entry, match)) for entry, match in matches) <= MAX_CONTEXT_CHARS
 
 
 @pytest.mark.parametrize(

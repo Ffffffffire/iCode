@@ -34,4 +34,8 @@ async def memory_trace_draft(context: TrajectoryContext, event: PersonalMemoryTr
     }
     if is_valid_analytics_id(event.opening_item_id):
         payload["opening_item_id"] = event.opening_item_id
+    if event.state:
+        payload["state"] = event.state
+    if event.authorization:
+        payload["authorization"] = event.authorization
     await context.sink.emit(context.draft(_EVENT_TYPES[event.kind], payload=payload))

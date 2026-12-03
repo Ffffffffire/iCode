@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from functools import lru_cache
 from heapq import nsmallest
-from itertools import zip_longest
+from itertools import islice, zip_longest
 from threading import RLock
 
 from chrys.foundation.models.personal_memory import MemoryDraft, MemoryMatch, PersonalMemory
@@ -144,9 +144,33 @@ _STOP = frozenset(
     ]
 )
 _CHINESE_STOP = re.compile("|".join(sorted((word for word in _STOP if not word.isascii()), key=len, reverse=True)))
-# Platform vocabulary is useful for deliberate browsing, but cannot by itself
-# distinguish authoring a Skill from researching an Agent Harness.
-_BACKGROUND_TERMS = frozenset({"agent", "agents", "智能", "能体"})
+# Common task and platform vocabulary can help deliberate browsing. It does not
+# identify a decision on its own or contribute to automatic ranking.
+_BACKGROUND_TERMS = frozenset(
+    {
+        "agent",
+        "agents",
+        "tool",
+        "tools",
+        "file",
+        "智能",
+        "能体",
+        "调用",
+        "工具",
+        "不要",
+        "开发",
+        "知识",
+        "分析",
+        "工作",
+        "平台",
+        "抽取",
+        "仓库",
+        "更新",
+        "修改",
+        "任务",
+        "关键",
+    }
+)
 _EDGE = frozenset("的了也就与或把被吗呢吧")
 _WORDS = re.compile(r"\.net\b|[a-z0-9][a-z0-9_.-]*(?:\+\+|#)?", re.IGNORECASE)
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -163,11 +187,12 @@ _ALIASES = {
     "rebase": ("git rebase", "rebase", "rebasing", "变基"),
     "observability": ("observability", "可观测性"),
     "web": ("webpage", "website", "html", "网页", "网站"),
+    "agent_profile": ("agent profile", "agent profiles", "agent-profile", "智能体配置", "智能体档案"),
 }
 _ALIAS_TERMS = {alias: "@" + concept for concept, aliases in _ALIASES.items() for alias in aliases}
 # Product names are not generic coding cues; aliases retain their established
 # meaning when embedded as a filename component (for example PowerPoint.md).
-_PROTECTED_WORDS = frozenset({".net", "icode", *_ALIAS_TERMS})
+_PROTECTED_WORDS = frozenset({".net", "icode", "javascript", "typescript", "arkts", "powershell", *_ALIAS_TERMS})
 _ALIAS_PATTERN = re.compile(
     r"(?<![a-z0-9])(?:"
     + "|".join(
@@ -203,6 +228,18 @@ _NON_CREATION = re.compile(
     re.IGNORECASE,
 )
 _ARTIFACT_FORMATS = frozenset({"@slides", "@web"})
+_FIXED_REPLY = re.compile(
+    r"(?:(?:请\s*)?(?:只|仅)(?:需(?:要)?)?\s*(?:回复|回答|输出|返回)\s*"
+    r"|(?:please\s+)?(?:(?:only|just)\s+(?:reply|respond|return|output)(?:\s+with)?"
+    r"|(?:reply|respond)\s+(?:only\s+with|with\s+exactly)|(?:return|output)\s+exactly)\s+)"
+    r'(?:"[^"\n]{1,80}"|`[^`\n]{1,80}`|“[^”\n]{1,80}”|ok|ready|ack|pong|done|收到|好的)'
+    r"[.。!\uff01,\uff0c\s]*(?:(?:请\s*)?(?:不要|不用|禁止|别)\s*(?:调用|使用)\s*(?:任何|任意)?\s*工具"
+    r"|(?:do not|don't)\s+(?:call|use)\s+(?:any\s+)?tools)?[.。!\uff01\s]*",
+    re.IGNORECASE,
+)
+_NAMED_METHODS = re.compile(r"点名|by name|explicitly nam(?:e|es|ed|ing)", re.IGNORECASE)
+_METHOD_SECTIONS = re.compile(r"(?m)(?=^#{2,3} )|(?<=[:\uff1a;\uff1b。\n])(?=\s*[\u2460-\u2473])")
+_ALIAS_NEGATION = re.compile(r"(?:不要|不必|不用|无需|别)\s*(?:使用|采用|用|按)?\s*$|\b(?:without|avoid|don't use)\s*$")
 MAX_RECALL_ALTERNATIVES = 2
 MAX_ALTERNATIVE_CHARS = 320
 _FIELD_WEIGHTS = (4.0, 3.0, 1.0)
@@ -224,6 +261,55 @@ def continues_previous_task(query: str) -> bool:
     return bool(_CONTINUATION.fullmatch(query.strip()))
 
 
+def requests_fixed_reply(query: str) -> bool:
+    """A requested literal response leaves no decision for advice to change."""
+    return len(query) <= 256 and bool(_FIXED_REPLY.fullmatch(query.strip()))
+
+
+def _named_application(draft: MemoryDraft) -> bool:
+    return bool(draft.aliases and _NAMED_METHODS.search(draft.when_to_use))
+
+
+@lru_cache(maxsize=256)
+def _alias_phrase(alias: str) -> re.Pattern[str]:
+    literal = _normalize(alias)
+    start = r"(?<![a-z0-9])" if literal[0].isascii() and literal[0].isalnum() else ""
+    end = r"(?![a-z0-9])" if literal[-1].isascii() and literal[-1].isalnum() else ""
+    return re.compile(start + re.escape(literal) + end)
+
+
+def _alias_matches(alias: str, query: str, *, automatic: bool) -> bool:
+    return any(
+        not automatic or not _ALIAS_NEGATION.search(query[max(0, match.start() - 24) : match.start()])
+        for match in _alias_phrase(alias).finditer(query)
+    )
+
+
+def focused_advice(draft: MemoryDraft, terms: tuple[str, ...]) -> str:
+    """Project only unambiguously named sections of a collection; keep its preface."""
+    if not _named_application(draft):
+        return draft.content
+    names = tuple(alias for alias in draft.aliases if alias in terms)
+    if not names:
+        return draft.content
+    preface, *sections = _METHOD_SECTIONS.split(draft.content)
+    if len(sections) < 2:
+        return draft.content
+
+    selected: set[int] = set()
+    for alias in names:
+        phrase = _alias_phrase(alias)
+        hits = [
+            index
+            for index, section in enumerate(sections)
+            if phrase.search(_normalize(section.split("\n", 1)[0] if section.startswith("##") else section))
+        ]
+        if len(hits) != 1:
+            return draft.content
+        selected.add(hits[0])
+    return "\n".join(part.strip() for part in (preface, *(sections[i] for i in sorted(selected))) if part.strip())
+
+
 def _literal_tokens(text: str) -> list[str]:
     words = [word for raw in _WORDS.findall(text) if len(word := raw.rstrip(".")) > 1 and word not in _STOP]
     if text.isascii():
@@ -238,14 +324,18 @@ def _literal_tokens(text: str) -> list[str]:
     return words
 
 
-def _tokens(text: str) -> Counter[str]:
+def _tokens(text: str, *, index_components: bool = False) -> Counter[str]:
     result: Counter[str] = Counter()
     for segment in (_normalize(text), _identifier_terms(text)):
         terms: Counter[str] = Counter()
         position = 0
         for match in _ALIAS_PATTERN.finditer(segment):
             terms.update(_literal_tokens(segment[position : match.start()]))
-            terms[_ALIAS_TERMS[match[0]]] += 1
+            concept = _ALIAS_TERMS[match[0]]
+            terms[concept] += 1
+            if index_components and concept == "@agent_profile":
+                # Keep the individual nouns searchable in deliberate browsing.
+                terms.update(_literal_tokens(match[0]))
             position = match.end()
         terms.update(_literal_tokens(segment[position:]))
         # Original identifiers and their parts are two readings of the same
@@ -268,6 +358,10 @@ def linked_to_decision(draft: MemoryDraft, terms: frozenset[str], *, needs_corro
     condition = _tokens(draft.when_to_use).keys()
     formats = condition & _ARTIFACT_FORMATS
     if formats and not formats & terms:
+        return False
+    if "@agent_profile" in condition and "@agent_profile" not in terms:
+        return False
+    if _named_application(draft):
         return False
     return not needs_corroboration or bool(terms & (condition | _tokens(draft.title).keys()))
 
@@ -398,12 +492,13 @@ class _Document:
     fields: tuple[Counter[str], ...]
     lengths: tuple[int, ...]
     anchors: frozenset[str]
+    named_application: bool
 
     @classmethod
     def build(cls, entry: PersonalMemory) -> _Document:
         draft = entry.draft
         fields = tuple(
-            _tokens(text)
+            _tokens(text, index_components=True)
             for text in (draft.title, " ".join((draft.when_to_use, *draft.topics, *draft.aliases)), draft.content)
         )
         return cls(
@@ -413,6 +508,7 @@ class _Document:
             fields,
             tuple(sum(field.values()) for field in fields),
             frozenset(fields[0].keys() | fields[1].keys()),
+            _named_application(draft),
         )
 
 
@@ -430,6 +526,7 @@ class _Index:
         self.anchors: dict[str, set[str]] = {}
         self.identities: dict[str, set[str]] = {}
         self.titles: dict[str, set[str]] = {}
+        self.related: dict[tuple[str, str], dict[str, None]] = {}
         self.spellings: dict[str, set[str]] = {}
         self.views: OrderedDict[tuple[str | None, frozenset[str] | None], _View] = OrderedDict()
         self._indexed: tuple[PersonalMemory, ...] | None = None
@@ -447,6 +544,17 @@ class _Index:
         _posting(self.titles, doc.title, memory_id, add=add)
         for length in range(8, len(memory_id) + 1):
             _posting(self.identities, memory_id[:length], memory_id, add=add)
+        for relation in doc.draft.relations:
+            if relation.kind not in ("supports", "exception", "derived_from"):
+                continue
+            key = (relation.memory_id, doc.draft.workspace)
+            links = self.related.setdefault(key, {})
+            if add:
+                links[memory_id] = None
+            else:
+                links.pop(memory_id, None)
+                if not links:
+                    del self.related[key]
 
     def synchronize(self, entries: tuple[PersonalMemory, ...], *, include_inactive: bool = False) -> None:
         if self._indexed is entries and self._include_inactive == include_inactive:
@@ -548,6 +656,10 @@ class _Index:
             if len(nearby) == 1:
                 corrected[next(iter(nearby))] = token
         searched = tokens | corrected.keys()
+        if "@agent_profile" in searched:
+            searched -= {"agent", "profile", "profiles", "agent-profile"}
+        if automatic:
+            searched -= _BACKGROUND_TERMS
         postings = {term: self.postings.get(term, set()) & view.ids for term in searched}
         candidates = direct | phrases | set().union(*postings.values())
         idf = {term: math.log1p((len(view.ids) - len(ids) + 0.5) / (len(ids) + 0.5)) for term, ids in postings.items()}
@@ -569,15 +681,22 @@ class _Index:
             formats = doc.fields[1].keys() & _ARTIFACT_FORMATS
             if automatic and mid not in direct and formats and requested_formats and not formats & requested_formats:
                 continue
-            relevant_anchors = anchored - _BACKGROUND_TERMS if automatic else anchored
+            if (
+                automatic
+                and mid not in direct
+                and mid not in phrases
+                and (doc.named_application or ("@agent_profile" in doc.fields[1] and "@agent_profile" not in searched))
+                and not any(_alias_matches(alias, query, automatic=True) for alias in doc.draft.aliases)
+            ):
+                continue
             if exact_action_terms is not None:
                 # An action needs literal support from its target.
-                action_anchors = relevant_anchors & tokens
+                action_anchors = anchored & tokens
                 if (formats and not formats & exact_action_terms) or (
                     len(action_anchors) < 2 and not action_anchors & exact_action_terms
                 ):
                     continue
-            if mid not in direct and mid not in phrases and not relevant_anchors and (automatic or len(body) < 2):
+            if mid not in direct and mid not in phrases and not anchored and (automatic or len(body) < 2):
                 continue
             matched = anchored | body
             score = 0.0
@@ -607,7 +726,10 @@ class _Index:
                 routes.append("topic")
             if matched & corrected.keys():
                 routes.append("spelling")
-            if any(_normalize(alias) in query for alias in doc.draft.aliases):
+            alias_hits = tuple(
+                alias for alias in doc.draft.aliases if _alias_matches(alias, query, automatic=automatic)
+            )
+            if alias_hits:
                 routes.append("alias")
             if continued:
                 routes.append("context")
@@ -615,7 +737,9 @@ class _Index:
                 f"{corrected[term]} → {term.lstrip('@')}" if term in corrected else aliases.get(term, term)
                 for term in sorted(matched, key=lambda term: (-idf[term], term))
             )[:8]
-            matches.append(MemoryMatch(mid, doc.revision, terms, tuple(routes)))
+            matches.append(
+                MemoryMatch(mid, doc.revision, tuple(dict.fromkeys((*alias_hits, *terms)))[:8], tuple(routes))
+            )
         result = tuple(matches)
         if limit != _MAX_CANDIDATES:
             return result
@@ -654,7 +778,8 @@ class MemoryRetriever:
                 for target in action_targets
                 if len(terms := _tokens(target)) == 1
                 for term in terms
-                if not term.startswith("@") or (target.startswith("@") and term in _ARTIFACT_FORMATS)
+                if not term.startswith("@")
+                or (target.startswith("@") and term in _ARTIFACT_FORMATS | {"@agent_profile"})
             )
         with self._lock:
             self._index.synchronize(entries)
@@ -694,7 +819,27 @@ class MemoryRetriever:
             self._index.synchronize(entries, include_inactive=True)
             return self._index.search(query[:4000], None, automatic=False, continued=False, limit=len(entries))
 
-    def near_duplicates(self, entries: tuple[PersonalMemory, ...], draft: MemoryDraft) -> tuple[PersonalMemory, ...]:
+    def linked_entries(
+        self, entries: tuple[PersonalMemory, ...], seeds: tuple[str, ...], workspace: str
+    ) -> tuple[str, ...]:
+        """Return a bounded one-hop shortlist from the same index as lexical lookup."""
+        with self._lock:
+            self._index.synchronize(entries)
+            return tuple(
+                dict.fromkeys(
+                    mid
+                    for seed in seeds
+                    for scope in dict.fromkeys((workspace, ""))
+                    for mid in islice(self._index.related.get((seed, scope), ()), 32)
+                )
+            )
+
+    def near_duplicates(
+        self, entries: tuple[PersonalMemory, ...], draft: MemoryDraft, *, compare_paused_conditions: bool = False
+    ) -> tuple[PersonalMemory, ...]:
+        content = _normalize(draft.content)
+        if len(content) < 24:
+            return ()
         candidates = self.search(
             tuple(replace(e, state="active") for e in entries),
             draft.title + " " + draft.content + " " + draft.when_to_use,
@@ -702,14 +847,21 @@ class MemoryRetriever:
             automatic=False,
         )
         ids = {m.memory_id for m in candidates}
-        content = _normalize(draft.content)
-        return tuple(
-            e
-            for e in entries
-            if e.id in ids
-            and e.draft.workspace == draft.workspace
-            and e.draft.kind == draft.kind
-            and _normalize(e.draft.when_to_use) == _normalize(draft.when_to_use)
-            and len(content) >= 24
-            and SequenceMatcher(None, content, _normalize(e.draft.content), autojunk=False).ratio() >= 0.92
-        )
+        condition = _normalize(draft.when_to_use)
+        duplicates = []
+        for entry in entries:
+            other = entry.draft
+            if entry.id not in ids or (other.workspace, other.kind) != (draft.workspace, draft.kind):
+                continue
+            previous_condition = _normalize(other.when_to_use)
+            same_condition = previous_condition == condition or (
+                compare_paused_conditions
+                and entry.state == "archived"
+                and SequenceMatcher(None, previous_condition, condition, autojunk=False).ratio() >= 0.8
+            )
+            if (
+                same_condition
+                and SequenceMatcher(None, content, _normalize(other.content), autojunk=False).ratio() >= 0.92
+            ):
+                duplicates.append(entry)
+        return tuple(duplicates)

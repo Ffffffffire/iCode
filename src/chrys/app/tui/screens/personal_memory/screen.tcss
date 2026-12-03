@@ -71,17 +71,21 @@ PersonalMemoryScreen #memory-settings {
     height: 2; border-top: solid $tui-border-foreground 15%; padding: 0 1;
 }
 PersonalMemoryScreen #memory-mode { width: 25; height: auto; margin-right: 2; }
-PersonalMemoryScreen #memory-settings SelectCurrent {
+PersonalMemoryScreen #memory-settings SelectCurrent, PersonalMemoryScreen #memory-dreaming SelectCurrent {
     height: 1; border: none; padding: 0 1; background: $foreground 8%;
 }
 PersonalMemoryScreen #memory-settings Select:focus > SelectCurrent { background: $foreground 12%; }
 PersonalMemoryScreen #memory-filters Select:focus > SelectCurrent { background: $foreground 12%; }
-PersonalMemoryScreen #memory-settings SelectOverlay {
+PersonalMemoryScreen #memory-settings SelectOverlay, PersonalMemoryScreen #memory-dreaming SelectOverlay {
     border: round $tui-border-primary $border-opacity; max-height: 8;
 }
 PersonalMemoryScreen #memory-capture {
     height: auto; width: 1fr;
 }
+PersonalMemoryScreen #memory-dream-controls { height: auto; min-height: 1; padding: 0 1; }
+PersonalMemoryScreen #memory-dreaming { height: auto; width: 19; margin-right: 1; }
+PersonalMemoryScreen #memory-dream-now { padding: 0 1; }
+PersonalMemoryScreen #memory-dream-progress { width: 1fr; height: auto; display: none; padding: 0 1; color: $text-muted; }
 PersonalMemoryScreen #memory-actions { height: 3; padding: 1 1; }
 PersonalMemoryScreen #memory-actions Button { margin-right: 1; }
 PersonalMemoryScreen #memory-action-spacer { width: 1fr; height: 1; }

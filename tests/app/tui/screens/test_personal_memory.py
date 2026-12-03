@@ -20,14 +20,191 @@ from chrys.app.tui.widgets.chrome.hook_indicator import HookIndicator
 from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.personal_memory import PersonalMemoryChanged, PersonalMemoryCommand
-from chrys.foundation.models.personal_memory import MemoryDraft, MemorySource
+from chrys.foundation.models.personal_memory import (
+    DreamProgress,
+    KnowledgeChange,
+    KnowledgePageDraft,
+    MemoryDraft,
+    MemoryRelation,
+    MemorySource,
+)
 from chrys.kernel import Message
 from chrys.service.personal_memory.controller import PersonalMemoryController
 from chrys.service.personal_memory.runtime import PersonalMemoryRuntime
 from chrys.service.personal_memory.store import PersonalMemoryStore
+from chrys.service.profiles.models.schema import ModelProfile
+from chrys.service.state.store import JsonFileStateStore
 from tests.support.tui_app_harness import SessionGenerationEngine, make_chrys_app
 from tests.support.tui_helpers import click_when_settled, resize_when_settled, rich_plain
 from tests.support.waiting import wait_for
+
+
+async def test_background_review_switch_and_progress_are_independent_of_foreground_capture(tmp_path):
+    bus = EventBus()
+    store = PersonalMemoryStore(tmp_path / "memory.json")
+    await bus.subscribe(PersonalMemoryCommand, PersonalMemoryController(bus, store).handle)
+    app = make_chrys_app(tmp_path / "sessions", engine=SessionGenerationEngine(), event_bus=bus)
+    async with app.run_test(size=(78, 32)) as pilot:
+        screen = PersonalMemoryScreen(bus=bus, workspace=str(tmp_path), session_id="one")
+        app.push_screen(screen)
+        await wait_for(
+            lambda: screen.is_mounted and not screen.query_one("#memory-dreaming", Select).disabled,
+            pilot=pilot,
+            description="dreaming switch ready",
+        )
+        setting = screen.query_one("#memory-dreaming", Select)
+        progress = screen.query_one("#memory-dream-progress", Static)
+        assert setting.value is False and not progress.display
+        setting.value = True
+        await wait_for(lambda: screen.snapshot.dreaming, pilot=pilot, description="dreaming enabled")
+        assert not screen.snapshot.capture
+        await bus.publish(
+            PersonalMemoryChanged(dream_progress=DreamProgress("scanning", total=7, completed=3, proposed=1))
+        )
+        await wait_for(
+            lambda: "7" in rich_plain(progress.render()), pilot=pilot, description="coverage counts on panel"
+        )
+        assert progress.display
+        setting.value = False
+        await wait_for(lambda: not screen.snapshot.dreaming, pilot=pilot, description="weekly review disabled")
+        assert progress.display
+
+
+async def test_manual_review_click_releases_the_panel_and_chat_input_during_inference(tmp_path, monkeypatch):
+    bus = EventBus()
+    store = PersonalMemoryStore(tmp_path / "memory.json")
+    store.save(MemoryDraft("Replay", "Check recipients after replay.", "When testing delivery"), MemorySource())
+    service = PersonalMemoryController(bus, store, sessions=JsonFileStateStore(tmp_path / "sessions"))
+    await bus.subscribe(PersonalMemoryCommand, service.handle)
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def slow_model(profile, rows, primary):
+        entered.set()
+        await release.wait()
+        return "[]"
+
+    async def changed(reply):
+        if reply.dream_progress and reply.dream_progress.phase == "complete":
+            finished.set()
+
+    monkeypatch.setattr("chrys.service.personal_memory.controller.analyze", slow_model)
+    await bus.subscribe(PersonalMemoryChanged, changed)
+    model = ModelProfile(id="test", name="Test", provider="mock")
+    service.start_background(lambda: model, lambda: False)
+    app = make_chrys_app(tmp_path / "sessions", engine=SessionGenerationEngine(), event_bus=bus)
+    try:
+        async with app.run_test(size=(60, 30)) as pilot:
+            main = app.screen
+            screen = PersonalMemoryScreen(bus=bus, workspace=str(tmp_path), session_id="one")
+            app.push_screen(screen)
+            await wait_for(lambda: screen.is_mounted and screen._loaded, pilot=pilot, description="memory panel")
+            await click_when_settled(pilot, screen.query_one("#memory-dream-now", Button))
+            await asyncio.wait_for(entered.wait(), 5)
+            await pilot.press("escape")
+            assert app.screen is main and not finished.is_set()
+            editor = main.query_one("#chat-input", TextArea)
+            editor.focus()
+            await pilot.press("h", "i")
+            assert editor.text == "hi" and not store.load().dreaming
+            release.set()
+            await asyncio.wait_for(finished.wait(), 5)
+    finally:
+        release.set()
+        await service.close_background()
+
+
+async def test_can_preview_a_proposed_knowledge_page_then_remember_it(tmp_path: Path) -> None:
+    bus = EventBus()
+    store = PersonalMemoryStore(tmp_path / "memory.json")
+    source = await asyncio.to_thread(
+        store.save, MemoryDraft("Trial run", "Observed a changed result", "When trialling a field"), MemorySource()
+    )
+    pending = await asyncio.to_thread(
+        store.save,
+        MemoryDraft(
+            "Consumer check",
+            "Validate with one field.",
+            "When adding a reused output",
+            relations=(MemoryRelation(source.id, 1, "derived_from", "Trial result", requires_current=False),),
+        ),
+        MemorySource(),
+        candidate=True,
+        authorization="request",
+        knowledge_draft=KnowledgePageDraft('<a id="trial"></a>\n## Verify the trial\n\nCheck the result.', "trial"),
+    )
+    await bus.subscribe(PersonalMemoryCommand, PersonalMemoryController(bus, store).handle)
+    app = make_chrys_app(tmp_path / "sessions", engine=SessionGenerationEngine(), event_bus=bus)
+    async with app.run_test(size=(84, 36)) as pilot:
+        screen = PersonalMemoryScreen(
+            bus=bus, workspace=str(tmp_path), session_id="one", initial_view="candidate", memory_id=pending.id
+        )
+        app.push_screen(screen)
+        await wait_for(
+            lambda: screen.is_mounted and bool(screen.snapshot.entries), pilot=pilot, description="proposal loaded"
+        )
+        await click_when_settled(pilot, screen.query_one("#memory-knowledge", Button))
+        await wait_for(
+            lambda: isinstance(app.screen, ConfirmDialog) and app.screen.is_mounted,
+            pilot=pilot,
+            description="proposed knowledge preview",
+        )
+        assert "Verify the trial" in rich_plain(app.screen.query_one("#memory-knowledge-preview", Static).content)
+        await pilot.press("escape")
+        await wait_for(lambda: app.screen is screen, pilot=pilot, description="returned to proposal")
+        await click_when_settled(pilot, screen.query_one("#memory-accept", Button))
+        await wait_for(
+            lambda: any(entry.id == pending.id and entry.draft.knowledge_ref for entry in screen.snapshot.entries),
+            pilot=pilot,
+            description="page published with method",
+        )
+
+
+async def test_review_shows_which_existing_method_will_retire(tmp_path: Path) -> None:
+    bus = EventBus()
+    store = PersonalMemoryStore(tmp_path / "memory.json")
+    source = store.save(MemoryDraft("Exporter", "Receivers read the owner.", "When exporting"), MemorySource())
+    original = store.save(
+        MemoryDraft(
+            "Routing check",
+            "Swap owners.",
+            "When routing",
+            relations=(
+                MemoryRelation(source.id, source.revision, "derived_from", "This export drives notifications."),
+            ),
+        ),
+        MemorySource(),
+    )
+    store.set_state(source.id, source.revision, "archived")
+    pending = store.save(
+        MemoryDraft("Routing check", "Swap owners.", "When routing"),
+        MemorySource(),
+        candidate=True,
+        replaces_id=original.id,
+        replaces_revision=original.revision,
+        authorization="request",
+        change=KnowledgeChange(
+            "retire", "This export no longer drives notifications.", ((original.id, original.revision), (source.id, 2))
+        ),
+    )
+    await bus.subscribe(PersonalMemoryCommand, PersonalMemoryController(bus, store).handle)
+    app = make_chrys_app(tmp_path / "sessions", engine=SessionGenerationEngine(), event_bus=bus)
+    async with app.run_test(size=(84, 36)) as pilot:
+        screen = PersonalMemoryScreen(
+            bus=bus, workspace=str(tmp_path), session_id="one", initial_view="candidate", memory_id=pending.id
+        )
+        app.push_screen(screen)
+        await wait_for(
+            lambda: screen.is_mounted and bool(screen.snapshot.entries), pilot=pilot, description="retirement loaded"
+        )
+        button = screen.query_one("#memory-accept", Button)
+        assert "Retire" in str(button.label)
+        assert "no longer drives" in rich_plain(screen.query_one("#memory-replacement", Static).content)
+        await click_when_settled(pilot, button)
+        await wait_for(
+            lambda: any(e.id == original.id and e.state == "archived" for e in screen.snapshot.entries),
+            pilot=pilot,
+            description="original retired",
+        )
 
 
 async def test_slash_memory_creates_edits_archives_and_forgets_through_ui(tmp_path: Path) -> None:

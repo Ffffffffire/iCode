@@ -68,6 +68,63 @@ async def test_identical_text_on_new_turn_has_new_receipt_and_exclusion_scope(tm
     assert store.load().recalls[-1].matches[0].memory_id == entry.id
 
 
+async def test_user_feedback_on_the_previous_answer_uses_its_delivery(tmp_path: Path) -> None:
+    store = PersonalMemoryStore(tmp_path / "memory.json")
+    entry = store.save(MemoryDraft("Cache versions", "Check versions first", "cache stale"), MemorySource())
+    runtime = runtime_for(store, tmp_path)
+    await _answer(runtime, Message("user", ["Diagnose stale cache versions"]))
+    original = store.load().recalls[-1]
+    assert original.provided
+
+    feedback = "That suggestion did not apply to the previous task."
+    await runtime.prepare([Message("user", [feedback])])
+    new_turn = store.load().recalls[-1]
+    assert new_turn.turn_id != original.turn_id and new_turn.provided == ()
+    result = await runtime.review_memory(
+        entry.id,
+        entry.revision,
+        "not_applicable",
+        "The last task used a configuration without a cache.",
+        feedback,
+        previous_turn=True,
+    )
+    assert json.loads(result)["turn_id"] == original.turn_id
+    snapshot = store.load()
+    assert snapshot.recalls[-1].excluded_ids == ()
+    assert snapshot.activity[-1].turn_id == original.turn_id
+    assert snapshot.activity[-1].action == "not_applicable"
+    assert snapshot.uses[0].skips[0].context_key == original.provided[0].context_key
+    assert store.recall("Diagnose stale cache versions", str(tmp_path), record=False)
+
+
+async def test_an_explicit_follow_up_keeps_its_step_and_time_without_a_redundant_flag(tmp_path: Path) -> None:
+    store = PersonalMemoryStore(tmp_path / "memory.json")
+    runtime = runtime_for(store, tmp_path)
+    prompt = "Remember to run the staging rollback drill before the release."
+    runtime.observe([Message("user", [prompt])])
+    result = await runtime.propose_memory(
+        "Rollback drill",
+        "Run the staging rollback drill.",
+        "Before the release",
+        prompt,
+        kind="intention",
+        save_now=True,
+        next_step="Run one staging rollback",
+        remind_at="2000-01-01T09:00:00+08:00",
+    )
+    saved = json.loads(result)
+    assert saved["state"] == "active"
+    ((entry, match),) = store.recall("Next task", str(tmp_path), record=False)
+    assert match.layer == "L0"
+    assert entry.draft.follow_up == MemoryFollowUp(
+        next_step="Run one staging rollback",
+        remind_at="2000-01-01T09:00:00+08:00",
+    )
+    runtime.observe([Message("user", ["The rollback drill is complete."])])
+    await runtime.update_follow_up(entry.id, entry.revision, "completed", "The rollback drill is complete.")
+    assert store.recall("Next task", str(tmp_path), record=False) == ()
+
+
 async def test_follow_up_requires_user_for_activation_and_completion(tmp_path: Path) -> None:
     store = PersonalMemoryStore(tmp_path / "memory.json")
     store.configure("auto", True)

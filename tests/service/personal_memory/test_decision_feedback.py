@@ -119,6 +119,10 @@ def test_explicit_incorrect_feedback_still_stops_recall(tmp_path: Path) -> None:
 def test_each_new_recall_has_unknown_effect_until_the_user_reports_it(tmp_path: Path) -> None:
     store = PersonalMemoryStore(tmp_path / "memory.json")
     entry = store.save(MemoryDraft("Slides", "Use diagrams", "technical slides"), MemorySource())
+    endorsement = store.feedback(entry.id, 1, "helpful", session_id="one", source=MemorySource(role="user"))
+    assert endorsement.activity[-1].turn_id == ""
+    assert recent_usage(endorsement, entry.id, 1).effect == "unknown"
+
     store.recall("technical slides", "", session_id="one", turn_id="1")
     store.feedback(entry.id, 1, "applied", session_id="one", turn_id="1")
     assert recent_usage(store.load(), entry.id, 1).effect == "unknown"

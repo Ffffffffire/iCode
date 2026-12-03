@@ -7,6 +7,31 @@ from __future__ import annotations
 from chrys.foundation.i18n import MessageDef, msg
 
 TITLE = msg("tui.personal_memory.title", fallback="Personal Memory")
+DREAM_OFF = msg("tui.personal_memory.dream_off", fallback="Manual review")
+DREAM_ON = msg("tui.personal_memory.dream_on", fallback="Weekly review")
+DREAM_NOW = msg("tui.personal_memory.dream_now", fallback="Review now")
+DREAM_NOW_TIP = msg(
+    "tui.personal_memory.dream_now_tip",
+    fallback="Send new iCode evidence to the current model for one background review. You can keep chatting.",
+)
+DREAM_LIMIT = msg("tui.personal_memory.dream_limit", fallback="Weekly limit reached")
+DREAM_NO_MODEL = msg("tui.personal_memory.dream_no_model", fallback="Select a model to run a background review.")
+DREAM_TIP = msg(
+    "tui.personal_memory.dream_tip",
+    fallback="Weekly review checks related new iCode evidence with the current model. Suggestions wait for approval.",
+)
+DREAM_IDLE = msg("tui.personal_memory.dream_idle", fallback="Waiting for weekly review")
+DREAM_SCANNING = msg("tui.personal_memory.dream_scanning", fallback="Reviewing history")
+DREAM_COMPLETE = msg("tui.personal_memory.dream_complete", fallback="History reviewed")
+DREAM_RETRY = msg("tui.personal_memory.dream_retry", fallback="Some sources need a retry")
+DREAM_BUSY = msg("tui.personal_memory.dream_busy", fallback="Running in another window")
+DREAM_PAUSED = msg("tui.personal_memory.dream_paused", fallback="Paused")
+DREAM_PROGRESS = msg(
+    "tui.personal_memory.dream_progress",
+    fallback="{phase} · {done}/{total} sources · {proposed} new suggestions · {errors} errors",
+)
+DREAM_SOURCE = msg("tui.personal_memory.dream_source", fallback="Approved memory")
+DREAM_EVIDENCE = msg("tui.personal_memory.dream_evidence", fallback="Background review evidence")
 SEARCH = msg("tui.personal_memory.search", fallback="Search memories")
 ACTIVE = msg("tui.personal_memory.active", fallback="Saved")
 CANDIDATE = msg("tui.personal_memory.candidate", fallback="Review")
@@ -53,6 +78,16 @@ STALE = msg(
     "tui.personal_memory.stale", fallback="This task recalled revision {revision}; the memory has since changed."
 )
 REPLACEMENT = msg("tui.personal_memory.replacement", fallback="Proposed correction to {title}")
+APPLY_METHOD = msg("tui.personal_memory.apply_method", fallback="Update method")
+APPLY_LINK = msg("tui.personal_memory.apply_link", fallback="Add relationship")
+APPLY_REPAIR = msg("tui.personal_memory.apply_repair", fallback="Apply repair")
+APPLY_RETIRE = msg("tui.personal_memory.apply_retire", fallback="Retire original method")
+CONFIRM_RETIRE_BATCH = msg(
+    "tui.personal_memory.confirm_retire_batch",
+    fallback="Applying this selection will also retire these original methods: {titles}",
+)
+BOUND_FILE = msg("tui.personal_memory.bound_file", fallback="Bound project file · {path}")
+BEFORE_CHANGE = msg("tui.personal_memory.before_change", fallback="Previous version · {content}")
 COUNTS = msg("tui.personal_memory.counts", fallback="{active} active · {candidates} suggestions · {archived} archived")
 FORGET_CONFIRM = msg(
     "tui.personal_memory.forget_confirm",
@@ -224,12 +259,17 @@ HEALTH_REVIEW = msg("tui.personal_memory.health_review", fallback="{stale} to re
 ORGANIZE = msg("tui.personal_memory.organize", fallback="Review together")
 ORGANIZE_PROMPT = msg(
     "tui.personal_memory.organize_prompt",
-    fallback="Review my habits and conditional experience about {topic}. Inspect these memories: {references}. Propose a concise synthesis or merge, explain what each source contributes and which exceptions remain. Wait for my confirmation before retiring sources.",
+    fallback="Review my habits and conditional experience about {topic}. Inspect these memories: {references}. Propose a concise synthesis or merge, explain what each source contributes and which exceptions remain. If a reusable method needs steps and checks, propose a knowledge page. Wait for my confirmation before retiring sources.",
 )
 ORGANIZE_PROMPT_TOPIC = msg(
     "tui.personal_memory.organize_prompt_topic",
-    fallback="Review my habits and conditional experience about {topic}. Propose a concise synthesis or merge and explain which exceptions remain. Wait for my confirmation before retiring sources.",
+    fallback="Review my habits and conditional experience about {topic}. Propose a concise synthesis or merge and explain which exceptions remain. If a reusable method needs steps and checks, propose a knowledge page. Wait for my confirmation before retiring sources.",
 )
+KNOWLEDGE_PAGE = msg("tui.personal_memory.knowledge_page", fallback="Knowledge page")
+KNOWLEDGE_PREVIEW = msg("tui.personal_memory.knowledge_preview", fallback="Preview knowledge draft")
+KNOWLEDGE_PROVIDED = msg("tui.personal_memory.knowledge_provided", fallback="Section provided: {section}")
+RECALL_VIA = msg("tui.personal_memory.recall_via", fallback="Found through {title}")
+FAIL_KNOWLEDGE = msg("tui.personal_memory.fail_knowledge", fallback="The approved knowledge page could not be opened.")
 ORGANIZE_VIEW = msg("tui.personal_memory.organize_view", fallback="To organize")
 ORGANIZE_WHY = msg("tui.personal_memory.organize_why", fallback="Why it needs organizing")
 ORGANIZE_REASON_DUPLICATE = msg("tui.personal_memory.organize_reason_duplicate", fallback="Similar content")
@@ -326,6 +366,7 @@ FAIL_ACTION = msg(
 def failure_message(code: str) -> MessageDef:
     """Keep model-facing retry instructions out of visible UI error prose."""
     return {
+        "dream_model_missing": DREAM_NO_MODEL,
         "memory_source_missing": FAIL_SOURCE,
         "memory_not_distilled": FAIL_DISTILLED,
         "memory_request_missing": FAIL_REQUEST,
@@ -338,4 +379,5 @@ def failure_message(code: str) -> MessageDef:
         "memory_unavailable": FAIL_UNAVAILABLE,
         "memory_paused": FAIL_PAUSED,
         "memory_duplicate": FAIL_DUPLICATE,
+        "memory_knowledge_unavailable": FAIL_KNOWLEDGE,
     }.get(code, FAIL_ACTION)

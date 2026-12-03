@@ -10629,6 +10629,30 @@ msgstr ""
 msgid "tui.personal_memory.applied"
 msgstr ""
 
+#. English: Add relationship
+#. chrys-meta={"fingerprint":"58f935281ca7ad5718880e7b7b760ade6b2cd3c7db36077c3718e1a2f1a36673","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.apply_link"
+msgstr ""
+
+#. English: Update method
+#. chrys-meta={"fingerprint":"447f75438e0aa58de8489ca8ad753cd67374c7f13c8edca38352f28a26a8c203","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.apply_method"
+msgstr ""
+
+#. English: Apply repair
+#. chrys-meta={"fingerprint":"750610299e43f798c708645452f57e51638ed483fcd65a896c2f0b3eda9531ae","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.apply_repair"
+msgstr ""
+
+#. English: Retire original method
+#. chrys-meta={"fingerprint":"003e34f690b971ea188dde3880e508d705231cfd9f596b7ba7a522323c5a3ab5","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.apply_retire"
+msgstr ""
+
 #. English: Pause
 #. chrys-meta={"fingerprint":"73bddc1dd518d4cfa9b01d3bc69b5cf6f4e53b4a24801aa3770c33a7a8f9c58e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
@@ -10685,6 +10709,18 @@ msgstr[1] ""
 #. chrys-meta={"fingerprint":"abaf0ee38375abafe5e2aebc22d5eb121651c6e7ef90fbdb0f0c35cf19b23532","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.batch_limit"
+msgstr ""
+
+#. English: Previous version · {content}
+#. chrys-meta={"fingerprint":"7e9d9ab5fc6d167e82ac6f083b4b8613fe1c80eade17a0bc58c823d5d3cae6fb","multiline":false,"placeholders":["content"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.before_change"
+msgstr ""
+
+#. English: Bound project file · {path}
+#. chrys-meta={"fingerprint":"87eaf2dc9901b6cef1705454e83ad1213c20550322e5bdc46994470ed368ee90","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.bound_file"
 msgstr ""
 
 #. English: Cancel
@@ -10774,6 +10810,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"8b0f833c36dab7c2d31fde1e0ae85c76cef6ea0151d34aa75f92584880682e47","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.confirm_conditions"
+msgstr ""
+
+#. English: Applying this selection will also retire these original methods:
+#. {titles}
+#. chrys-meta={"fingerprint":"12da92d5d33b7f8dd87a0ec8d1a732ce4bbe76d7ee30f20b00b3b6ab05d279f4","multiline":false,"placeholders":["titles"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.confirm_retire_batch"
 msgstr ""
 
 #. English: Other suggestions ({pending})
@@ -10921,6 +10964,105 @@ msgstr ""
 msgid "tui.personal_memory.draft_busy"
 msgstr ""
 
+#. English: Running in another window
+#. chrys-meta={"fingerprint":"2ff11b499462a7502ec39c3cdd9934cc2f9e49fac2825315c896a0c35a346395","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_busy"
+msgstr ""
+
+#. English: History reviewed
+#. chrys-meta={"fingerprint":"1216ca7ee6119f4fc3d38c93364a9ddcf830cbc21682009ace3f9a7ed7ddf060","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_complete"
+msgstr ""
+
+#. English: Background review evidence
+#. chrys-meta={"fingerprint":"7d23a76112706b3c5f5edb34b76925996f762fdf78ac51a1f4fa334b094798f9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_evidence"
+msgstr ""
+
+#. English: Waiting for weekly review
+#. chrys-meta={"fingerprint":"2b36c0e7082e4e14ed90b8eab91fc0aa6581417f66b09cff7ee354ea42761cfe","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_idle"
+msgstr ""
+
+#. English: Weekly limit reached
+#. chrys-meta={"fingerprint":"0fb06cc1f95d0b461ba1df5d080ced0d026f69b7b9359a696e43e23bebc469cb","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_limit"
+msgstr ""
+
+#. English: Select a model to run a background review.
+#. chrys-meta={"fingerprint":"c67672213e94153ef0f9957073f5c6c2621b6400f946a0036706ba6d4da6dd55","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_no_model"
+msgstr ""
+
+#. English: Review now
+#. chrys-meta={"fingerprint":"e3c616b16ba9560e57dc12af46b3fa7040486595516898119b54a95714ac94db","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_now"
+msgstr ""
+
+#. English: Send new iCode evidence to the current model for one background
+#. review. You can keep chatting.
+#. chrys-meta={"fingerprint":"0e09c1523bd4fa96914ecefa34585658052859e0a165bab4376b8dd9722c316a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_now_tip"
+msgstr ""
+
+#. English: Manual review
+#. chrys-meta={"fingerprint":"d1c9883f12fa55b2a88e9d98125880cfcec8ac277cb51e700e0774ecec5cf436","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_off"
+msgstr ""
+
+#. English: Weekly review
+#. chrys-meta={"fingerprint":"eb8eb645fd11bec4140d6f1d304829782ffa80655f3fe8042c780ef555595880","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_on"
+msgstr ""
+
+#. English: Paused
+#. chrys-meta={"fingerprint":"6e1674756d601e063a27ba0a862b47f71ce8458dda1046da1ddd41bc83987d70","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_paused"
+msgstr ""
+
+#. English: {phase} · {done}/{total} sources · {proposed} new suggestions ·
+#. {errors} errors
+#. chrys-meta={"fingerprint":"8b987ba0ced5489abc8620a7afe792f1ba3dd162a65e29dacda6621c9f1f74ce","multiline":false,"placeholders":["done","errors","phase","proposed","total"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_progress"
+msgstr ""
+
+#. English: Some sources need a retry
+#. chrys-meta={"fingerprint":"2dbcd529bc2c3e6b44e0b2f4bd065369c96edd84c72ebd20a270a06d76522710","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_retry"
+msgstr ""
+
+#. English: Reviewing history
+#. chrys-meta={"fingerprint":"06af7844d496c444c888b94f490c41179252c0bd495576d4e5feedad799d1e1e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_scanning"
+msgstr ""
+
+#. English: Approved memory
+#. chrys-meta={"fingerprint":"313d96ebe21c77d783896b8a632c5caa10c2e0ea9e9f06302e2c4a39afe52357","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_source"
+msgstr ""
+
+#. English: Weekly review checks related new iCode evidence with the current
+#. model. Suggestions wait for approval.
+#. chrys-meta={"fingerprint":"f42e654b78fbec14595686bd6f82211d8e975062c6ee6fb2383bc36136578018","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.dream_tip"
+msgstr ""
+
 #. English: Edit
 #. chrys-meta={"fingerprint":"bfae2b0cd1f29383075dc578f077e20bc8bc53eb5166a7c77df66aeff6d39865","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
@@ -10981,6 +11123,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"7ce0dbd902cf4e092978413b73e3f6c97ef74c7be54f9d4b08d853f5e87d798d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.fail_duplicate"
+msgstr ""
+
+#. English: The approved knowledge page could not be opened.
+#. chrys-meta={"fingerprint":"f27fd590506414127a0e95e75a02f0237ed146f82f082fe2191596f47b5c661b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.fail_knowledge"
 msgstr ""
 
 #. English: This memory was paused. Restore the existing entry to use it again.
@@ -11129,6 +11277,24 @@ msgstr ""
 #. chrys-meta={"fingerprint":"45ecb06550c1f99fec8149add2171863e345a461f6cc45daf1be1d4855a5eeef","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.kind"
+msgstr ""
+
+#. English: Knowledge page
+#. chrys-meta={"fingerprint":"d62a573bdb3387a7b2da5b45a03dd97dae3a2f3e1681cffa0a80b4e591eafe5f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.knowledge_page"
+msgstr ""
+
+#. English: Preview knowledge draft
+#. chrys-meta={"fingerprint":"25e38249f5f7891e7019cd745dd002d5a758a6c622e79668597dc46d994831cc","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.knowledge_preview"
+msgstr ""
+
+#. English: Section provided: {section}
+#. chrys-meta={"fingerprint":"950fc7e84251e97282de38535d8165eafec4a516178b5e852b57ecb332cc48d3","multiline":false,"placeholders":["section"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.knowledge_provided"
 msgstr ""
 
 #. English: Last recorded recall: {date}
@@ -11332,17 +11498,19 @@ msgstr ""
 
 #. English: Review my habits and conditional experience about {topic}. Inspect
 #. these memories: {references}. Propose a concise synthesis or merge, explain
-#. what each source contributes and which exceptions remain. Wait for my
+#. what each source contributes and which exceptions remain. If a reusable
+#. method needs steps and checks, propose a knowledge page. Wait for my
 #. confirmation before retiring sources.
-#. chrys-meta={"fingerprint":"6b32307907387c831630316ad200ce271caba8cf843f1dd682aba0a9040920c9","multiline":false,"placeholders":["references","topic"]}
+#. chrys-meta={"fingerprint":"494734e1bd29dd064aca6b2561633dbd95af73b7f7e2968c697ed85156c2a51f","multiline":false,"placeholders":["references","topic"]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.organize_prompt"
 msgstr ""
 
 #. English: Review my habits and conditional experience about {topic}. Propose
-#. a concise synthesis or merge and explain which exceptions remain. Wait for
+#. a concise synthesis or merge and explain which exceptions remain. If a
+#. reusable method needs steps and checks, propose a knowledge page. Wait for
 #. my confirmation before retiring sources.
-#. chrys-meta={"fingerprint":"a43e26324d9617f5206a34b00750e973e60d1574fa673cebc869ecf8d2c7fbac","multiline":false,"placeholders":["topic"]}
+#. chrys-meta={"fingerprint":"5c75d518c17001e0626bf840cf478dc15542a03708b59447169ace4ff4a5f33e","multiline":false,"placeholders":["topic"]}
 #: src/chrys/app/tui/screens/personal_memory/messages.py
 msgid "tui.personal_memory.organize_prompt_topic"
 msgstr ""
@@ -11460,6 +11628,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"52377312d8ea971568033bbb407e9dc854a02344a5acd77106f9ca1e88f26da1","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/personal_memory_messages.py
 msgid "tui.personal_memory.recall_tip"
+msgstr ""
+
+#. English: Found through {title}
+#. chrys-meta={"fingerprint":"5d98e534e40f03c6f15e99d2b0beb9b6513399d0913860b35cfd938b97173ccc","multiline":false,"placeholders":["title"]}
+#: src/chrys/app/tui/screens/personal_memory/messages.py
+msgid "tui.personal_memory.recall_via"
 msgstr ""
 
 #. English: This turn

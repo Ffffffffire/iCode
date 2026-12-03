@@ -63,6 +63,21 @@ async def test_a_rejected_save_records_its_code(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_candidate_write_trace_records_that_it_still_needs_review(tmp_path) -> None:
+    PersonalMemoryStore(tmp_path / "memory.json").configure("auto", True)
+    runtime, collector = await _runtime(tmp_path)
+    runtime.observe([Message("user", ["For a read-only survey, leave out the write tools."])])
+    await runtime.propose_memory(
+        "Read-only roles",
+        "Use read tools only.",
+        "When configuring a survey agent",
+        "For a read-only survey, leave out the write tools.",
+    )
+    (trace,) = collector.traces
+    assert (trace.kind, trace.state, trace.authorization) == ("save_committed", "candidate", "capture")
+
+
+@pytest.mark.asyncio
 async def test_recall_reports_entries_and_characters(tmp_path) -> None:
     runtime, collector = await _runtime(tmp_path)
     runtime.observe([Message("user", ["记住：提交前先跑测试。"])])

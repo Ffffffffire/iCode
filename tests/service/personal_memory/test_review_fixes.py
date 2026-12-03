@@ -79,6 +79,36 @@ def test_paused_fact_cannot_be_reintroduced_through_another_identity_or_automati
     assert store.load() == before
 
 
+def test_rephrasing_a_paused_lesson_does_not_propose_it_again(tmp_path: Path) -> None:
+    store = PersonalMemoryStore(tmp_path / "memory.json")
+    store.configure("auto", True)
+    draft = MemoryDraft(
+        "Repository Python checks",
+        "After editing Python, run the Ruff command documented by the repository.",
+        "When editing Python in this repository",
+    )
+    entry = store.save(draft, MemorySource(), candidate=True)
+    paused = store.set_state(entry.id, entry.revision, "archived").entries[0]
+
+    with pytest.raises(MemoryStoreError, match=paused.id) as failure:
+        store.save(
+            replace(draft, title="Ruff gates", when_to_use="When editing Python within this repository"),
+            MemorySource(),
+            candidate=True,
+            authorization="capture",
+        )
+    assert failure.value.code == "memory_paused"
+    assert store.load().entries == (paused,)
+
+    new = store.save(
+        replace(draft, when_to_use="When preparing a release bundle for external distribution"),
+        MemorySource(),
+        candidate=True,
+        authorization="capture",
+    )
+    assert new.id != paused.id
+
+
 async def test_history_reply_keeps_its_read_generation_if_forgetting_races_delivery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -582,7 +612,7 @@ async def test_auto_capture_does_not_activate_a_preference_quoted_as_an_example(
 
 
 def test_repeated_automatic_preparation_cannot_bypass_the_turn_character_budget(tmp_path: Path) -> None:
-    from chrys.service.personal_memory.store import MAX_TURN_CONTEXT_CHARS, render_memory
+    from chrys.service.personal_memory.store import MAX_TURN_CONTEXT_CHARS, render_recall
 
     store = PersonalMemoryStore(tmp_path / "memory.json")
     entries = [
@@ -591,7 +621,7 @@ def test_repeated_automatic_preparation_cannot_bypass_the_turn_character_budget(
     supplied = {}
     for entry in entries:
         for item, match in store.recall(entry.id, "", session_id="s", turn_id="t"):
-            supplied[item.id] = len(render_memory(item, match.terms))
+            supplied[item.id] = len(render_recall(item, match))
     assert len(supplied) < len(entries)
     assert sum(supplied.values()) <= MAX_TURN_CONTEXT_CHARS
     before = store.load().recalls[-1].context_chars

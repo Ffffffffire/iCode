@@ -93,7 +93,9 @@ def _results(messages: Sequence[Message]) -> Iterator[tuple[tuple[int, int], Con
                 )
 
 
-def _versions(result: Content, kind: str) -> Iterator[tuple[str, int] | None]:
+def _versions(
+    result: Content, kind: str, sections: set[tuple[str, int]] | None = None
+) -> Iterator[tuple[str, int] | None]:
     """Yield the revision of a complete row, or None when a clipped row cannot be checked."""
     if not isinstance(result.result, str) or result.exception is not None:
         return
@@ -112,7 +114,10 @@ def _versions(result: Content, kind: str) -> Iterator[tuple[str, int] | None]:
             continue
         for row in rows:
             if isinstance(row, dict) and isinstance(row.get("id"), str) and type(row.get("revision")) is int:
-                yield row["id"], row["revision"]
+                version = (row["id"], row["revision"])
+                if sections is not None and kind == "recall" and isinstance(row.get("knowledge_section"), str):
+                    sections.add(version)
+                yield version
 
 
 def _action_refs(result: Content) -> set[tuple[str, int]]:
@@ -129,10 +134,11 @@ def _action_refs(result: Content) -> set[tuple[str, int]]:
 
 def request_evidence(
     messages: Sequence[Message], opening_text: str, opening_refs: set[tuple[str, int]]
-) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
+) -> tuple[set[tuple[str, int]], set[tuple[str, int]], set[tuple[str, int]]]:
     """Identify the revisions supplied and any deferred actions whose withdrawal notice is on the wire."""
     versions: set[tuple[str, int]] = set()
     withdrawals: set[tuple[str, int]] = set()
+    sections: set[tuple[str, int]] = set()
     if opening_refs and any(
         content.type == "text" and content.text == opening_text
         for message in messages
@@ -145,8 +151,8 @@ def request_evidence(
         if kind == "action" and result.result == _WITHDRAWN_ACTION:
             withdrawals.update(_action_refs(result))
         elif kind in ("action", "recall"):
-            versions.update(version for version in _versions(result, kind) if version is not None)
-    return versions, withdrawals
+            versions.update(version for version in _versions(result, kind, sections) if version is not None)
+    return versions, withdrawals, sections
 
 
 def withdraw_tool_results(

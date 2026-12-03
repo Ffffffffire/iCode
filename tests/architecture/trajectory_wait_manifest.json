@@ -15,6 +15,13 @@
       "reason": "Execution-state notification delivery and draining have no enclosing trajectory interval proven for every call path.",
       "when": "all_paths"
     },
+    "memory-background-review": {
+      "classification": "B",
+      "container_rule": "unresolved_outer_container",
+      "degradation_rule": "Mark the containing residual Unresolved; never report it as exact.",
+      "reason": "Background memory review owns independent provider, local storage, progress and shutdown waits. These waits can run while no foreground turn exists.",
+      "when": "all_paths"
+    },
     "personal-memory-processing": {
       "classification": "B",
       "container_rule": "unresolved_outer_container",
@@ -765,6 +772,7 @@
         ["shield", "await asyncio.shield(task)", "unresolved"]
       ],
       "AgentEngine._release_resources": [
+        ["awaitable", "await self._personal_memory.close_background()", "memory-background-review"],
         ["awaitable", "await self._side_questions.close()", "unresolved"],
         ["awaitable", "await self._lifecycle.shutdown()", "unresolved"],
         ["awaitable", "await self._hook_confirmations.close()", "unresolved"]
@@ -4968,7 +4976,7 @@
     "chrys.service.llm.side_question": {
       "answer_side_question": [
         ["wrapper", "async with scoped_client(profile, request_role=RequestRole.SIDE_QUESTION, session_id=derive_llm_route_session_id(session_id, route_kind='side-question', model_profile=profile), parent_session_id=session_id, session_dir=session_dir)", "unresolved", "chrys.service.llm.clients.scoped_client"],
-        ["wrapper", "await get_final_response(client, messages, stream=profile.stream, options=_options(profile), timeout=profile.http_read_timeout)", "unresolved", "chrys.service.llm.one_shot.get_final_response"]
+        ["wrapper", "await get_final_response(client, messages, stream=profile.stream, options=isolated_model_options(profile), timeout=profile.http_read_timeout)", "unresolved", "chrys.service.llm.one_shot.get_final_response"]
       ]
     },
     "chrys.service.mcp._http_transport": {
@@ -5365,10 +5373,115 @@
       ]
     },
     "chrys.service.personal_memory.controller": {
+      "PersonalMemoryController._run_background": [
+        ["thread_pool", "await asyncio.to_thread(self._store.load)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(next_weekly_at, self._store.path)", "memory-background-review"],
+        ["awaitable", "await self._sweep", "memory-background-review"],
+        ["awaitable", "await self._bus.publish(PersonalMemoryChanged(dream_progress=worker.progress))", "memory-background-review"],
+        ["timeout", "await asyncio.wait_for(self._wake.wait(), timeout=delay)", "memory-background-review"]
+      ],
+      "PersonalMemoryController._run_background.notify": [
+        ["thread_pool", "await asyncio.to_thread(self._store.load)", "memory-background-review"],
+        ["awaitable", "await self._bus.publish(PersonalMemoryChanged(dream_progress=status, snapshot=snapshot, used_bytes=self._store.used_bytes))", "memory-background-review"]
+      ],
+      "PersonalMemoryController.close_background": [
+        ["awaitable", "await self._supervisor", "memory-background-review"]
+      ],
       "PersonalMemoryController.handle": [
         ["thread_pool", "await asyncio.to_thread(self._reply, event, traces)", "personal-memory-processing"],
+        ["thread_pool", "await asyncio.to_thread(last_progress, self._store.path)", "personal-memory-processing"],
         ["awaitable", "await self._bus.publish(reply)", "personal-memory-processing"],
         ["awaitable", "await self._bus.publish(trace)", "personal-memory-processing"]
+      ]
+    },
+    "chrys.service.personal_memory.dream_model": {
+      "analyze": [
+        ["thread_pool", "await asyncio.to_thread(_prepare_request, profile, rows, primary)", "memory-background-review"],
+        ["wrapper", "async with scoped_client(profile, request_role=RequestRole.MEMORY_DREAMING, session_id=route)", "memory-background-review", "chrys.service.llm.clients.scoped_client"],
+        ["wrapper", "await get_final_response(client, messages, stream=profile.stream, options=options, timeout=profile.http_read_timeout)", "memory-background-review", "chrys.service.llm.one_shot.get_final_response"]
+      ]
+    },
+    "chrys.service.personal_memory.dreaming": {
+      "DreamWorker._batch": [
+        ["thread_pool", "await asyncio.to_thread(self._validate_rows, rows)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(_session_stamp, self.sessions, meta)", "memory-background-review"],
+        ["wrapper", "await _finish_thread(checkpoint.acknowledge, path, batch)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"],
+        ["wrapper", "await _finish_thread(checkpoint.acknowledge, path, batch)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"],
+        ["awaitable", "await analyze(rows, len(batch))", "memory-background-review"],
+        ["wrapper", "await self._batch(analyze, batch, extra[:-1], checkpoint, path, available, checked)", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._batch"],
+        ["wrapper", "await self._ready(available)", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._ready"],
+        ["wrapper", "await self._batch(analyze, remaining, extra, checkpoint, path, available, checked)", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._batch"],
+        ["wrapper", "await _finish_thread(checkpoint.acknowledge, path, batch)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"],
+        ["wrapper", "await self._ready(lambda: True)", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._ready"],
+        ["thread_pool", "await asyncio.to_thread(_session_stamp, self.sessions, meta)", "memory-background-review"],
+        ["wrapper", "await _finish_thread(partial(admit, budget=budget), self.store, raw, rows, len(batch), self._manual)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"],
+        ["wrapper", "await _finish_thread(checkpoint.acknowledge, path, batch)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"]
+      ],
+      "DreamWorker._other_chat": [
+        ["thread_pool", "await asyncio.to_thread(RelatedChats, self._chats)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(self._related.find, batch)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(_session_stamp, self.sessions, other)", "memory-background-review"],
+        ["awaitable", "await self.sessions.load_session_transcript(other.session_id, include_folds=True)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(transcript_evidence, transcript, other.session_id, workspace_key(other.primary_cwd), title=other.display_title)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(RelatedChats.original, self._last_chat[1], source, batch[0].workspace)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(RelatedChats.excerpt, self._last_chat[1], batch, terms)", "memory-background-review"]
+      ],
+      "DreamWorker._ready": [
+        ["thread_pool", "await asyncio.to_thread(self.store.load)", "memory-background-review"]
+      ],
+      "DreamWorker._repair": [
+        ["thread_pool", "await asyncio.to_thread(self._repair_material, entry, reasons, state, active)", "memory-background-review"],
+        ["wrapper", "await self._other_chat((target,), entry, correction)", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._other_chat"],
+        ["thread_pool", "await asyncio.to_thread(_Checkpoint.read, path)", "memory-background-review"],
+        ["wrapper", "await self._batch(analyze, (target,), extra, checkpoint, path, available, [reference] if reference else [])", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._batch"],
+        ["wrapper", "await _finish_thread(checkpoint.finish, path, stamp, [target])", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"]
+      ],
+      "DreamWorker._source": [
+        ["wrapper", "await self._ready(available)", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._ready"],
+        ["thread_pool", "await asyncio.to_thread(knowledge.file_stamp, self.store.path, ref)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(_session_stamp, self.sessions, source)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(_Checkpoint.read, path)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(self._knowledge_rows, source)", "memory-background-review"],
+        ["awaitable", "await self.sessions.load_session_transcript(source.session_id, include_folds=True)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(transcript_evidence, transcript, source.session_id, workspace_key(source.primary_cwd), title=source.display_title)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(checkpoint.pending, rows)", "memory-background-review"],
+        ["wrapper", "await self._ready(available)", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._ready"],
+        ["thread_pool", "await asyncio.to_thread(self._comparison, batch, active)", "memory-background-review"],
+        ["wrapper", "await self._other_chat(batch, source if isinstance(source, PersonalMemory) else None)", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._other_chat"],
+        ["wrapper", "await self._batch(analyze, batch, comparisons, checkpoint, path, available, checked)", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._batch"],
+        ["wrapper", "await _finish_thread(checkpoint.acknowledge, path, batch)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"],
+        ["wrapper", "await _finish_thread(checkpoint.failed, path, batch)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"],
+        ["wrapper", "await _finish_thread(checkpoint.acknowledge, path, batch)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"],
+        ["awaitable", "await notify(self.progress)", "memory-background-review"],
+        ["wrapper", "await _finish_thread(checkpoint.finish, path, stamp, rows)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"]
+      ],
+      "DreamWorker.sweep": [
+        ["thread_pool", "await asyncio.to_thread(self.store.load)", "memory-background-review"],
+        ["wrapper", "await _finish_thread(lock.acquire)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"],
+        ["thread_pool", "await asyncio.to_thread(last_progress, self.store.path)", "memory-background-review"],
+        ["awaitable", "await notify(self.progress)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(self.store.load)", "memory-background-review"],
+        ["wrapper", "await _finish_thread(self._reserve_week, manual)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"],
+        ["thread_pool", "await asyncio.to_thread(last_progress, self.store.path)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(self._eligible, state.entries)", "memory-background-review"],
+        ["thread_pool", "await asyncio.to_thread(self._repair_queue, state)", "memory-background-review"],
+        ["awaitable", "await self.sessions.list_sessions(kind='chat')", "memory-background-review"],
+        ["awaitable", "await report(self.progress)", "memory-background-review"],
+        ["wrapper", "await self._ready(available)", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._ready"],
+        ["wrapper", "await self._repair(entry, reasons, state, ordinary, analyze, available)", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._repair"],
+        ["awaitable", "await report(self.progress)", "memory-background-review"],
+        ["wrapper", "await self._source(source, ordinary, analyze, available, report)", "memory-background-review", "chrys.service.personal_memory.dreaming.DreamWorker._source"],
+        ["wrapper", "await _finish_thread(self._write_progress, self.progress)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"],
+        ["wrapper", "await _finish_thread(lock.release)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"],
+        ["awaitable", "await notify(self.progress)", "memory-background-review"]
+      ],
+      "DreamWorker.sweep.report": [
+        ["wrapper", "await _finish_thread(self._write_progress, status)", "memory-background-review", "chrys.service.personal_memory.dreaming._finish_thread"],
+        ["awaitable", "await notify(status)", "memory-background-review"]
+      ],
+      "_finish_thread": [
+        ["shield", "await asyncio.shield(future)", "memory-background-review"],
+        ["wrapper", "await finish_close(future)", "memory-background-review", "chrys.foundation.util.once_close.finish_close"]
       ]
     },
     "chrys.service.personal_memory.runtime": {
@@ -5382,7 +5495,7 @@
         ["awaitable", "await self._bus.publish(PersonalMemoryChanged(session_id=self._session_id, error_code='memory_unavailable', error='Personal memory is unavailable; normal tool execution remains available.'))", "personal-memory-processing"]
       ],
       "PersonalMemoryRuntime._confirm_delivery": [
-        ["thread_pool", "await asyncio.to_thread(self._store.confirm_delivery, self._session_id, self._turn_id, fresh)", "personal-memory-processing"],
+        ["thread_pool", "await asyncio.to_thread(self._store.confirm_delivery, self._session_id, self._turn_id, fresh, new_sections)", "personal-memory-processing"],
         ["awaitable", "await self._bus.publish(PersonalMemoryChanged(snapshot=snapshot, session_id=self._session_id, used_bytes=self._store.used_bytes))", "personal-memory-processing"]
       ],
       "PersonalMemoryRuntime._preflight": [
@@ -5393,13 +5506,16 @@
         ["wrapper", "await self._trace('save_rejected', code=code)", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._trace"]
       ],
       "PersonalMemoryRuntime._trace": [
-        ["awaitable", "await self._bus.publish(PersonalMemoryTrace(kind=kind, code=code, view=view, entries=entries, characters=characters, outcome=outcome, session_id=self._session_id, turn_id=self._turn_id, opening_item_id=self._current_user[1].item_id if self._current_user else ''))", "personal-memory-processing"]
+        ["awaitable", "await self._bus.publish(PersonalMemoryTrace(kind=kind, code=code, view=view, entries=entries, characters=characters, outcome=outcome, state=state, authorization=authorization, session_id=self._session_id, turn_id=self._turn_id, opening_item_id=self._current_user[1].item_id if self._current_user else ''))", "personal-memory-processing"]
       ],
       "PersonalMemoryRuntime.organize_memory": [
         ["thread_pool", "await asyncio.to_thread(self._store.load)", "personal-memory-processing"],
         ["thread_pool", "await asyncio.to_thread(self._store.set_state, proposal.id, proposal.revision, 'active', session_id=self._session_id, turn_id=self._turn_id, confirmation=source)", "personal-memory-processing"],
         ["wrapper", "await self._changed(saved_memory_id=saved.id)", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._changed"],
-        ["thread_pool", "await asyncio.to_thread(self._store.save, draft, evidence, memory_id=first.id if action == 'link' else '', revision=first.revision if action == 'link' else 0, candidate=action in ('derive', 'propose_merge'), replaces_id=replaces_id if action == 'derive' else '', replaces_revision=replaces_revision if action == 'derive' else 0, request_workspace=self._workspace, authorization='request' if source else 'capture', reviewed=tuple(required), turn_id=self._turn_id)", "personal-memory-processing"],
+        ["thread_pool", "await asyncio.to_thread(knowledge.bind_file, self._workspace, dependency_file)", "personal-memory-processing"],
+        ["thread_pool", "await asyncio.to_thread(self._store.sources_changed, target, catalog)", "personal-memory-processing"],
+        ["thread_pool", "await asyncio.to_thread(knowledge.reviewed_page, self._store.path, ref, body)", "personal-memory-processing"],
+        ["thread_pool", "await asyncio.to_thread(self._store.save, draft, evidence, memory_id=first.id if action == 'link' else '', revision=first.revision if action == 'link' else 0, candidate=action in ('derive', 'propose_merge', 'propose_link'), replaces_id=first.id if action == 'propose_link' else replaces_id if action == 'derive' else '', replaces_revision=first.revision if action == 'propose_link' else replaces_revision if action == 'derive' else 0, request_workspace=self._workspace, authorization='request' if source else 'capture', reviewed=tuple(required), turn_id=self._turn_id, knowledge_draft=page, change=change)", "personal-memory-processing"],
         ["wrapper", "await self._changed(saved_memory_id=saved.id)", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._changed"]
       ],
       "PersonalMemoryRuntime.pause_memory": [
@@ -5408,7 +5524,9 @@
       ],
       "PersonalMemoryRuntime.prepare": [
         ["thread_pool", "await asyncio.to_thread(self._store.load)", "personal-memory-processing"],
+        ["thread_pool", "await asyncio.to_thread(self._check_files)", "personal-memory-processing"],
         ["thread_pool", "await asyncio.to_thread(self._store.maintain, workspace=self._workspace)", "personal-memory-processing"],
+        ["thread_pool", "await asyncio.to_thread(self._check_files)", "personal-memory-processing"],
         ["thread_pool", "await asyncio.to_thread(self._store.recall, query, self._workspace, session_id=self._session_id, turn_id=self._turn_id, context=context, defer_delivery=True)", "personal-memory-processing"],
         ["wrapper", "await self._changed()", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._changed"],
         ["awaitable", "await self._bus.publish(PersonalMemoryChanged(snapshot=state, session_id=self._session_id))", "personal-memory-processing"],
@@ -5436,7 +5554,7 @@
         ["awaitable", "await self._bus.publish(PersonalMemoryChanged(session_id=self._session_id, consents=consents, review_workspace=self._workspace, consent_generation=generation))", "personal-memory-processing"],
         ["wrapper", "await self._trace('consent_asked', entries=1)", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._trace"],
         ["thread_pool", "await asyncio.to_thread(self._store.save, draft, source, memory_id=replaces_id if active else '', revision=replaces_revision if active else 0, candidate=not active, replaces_id='' if active else replaces_id, replaces_revision=0 if active else replaces_revision, request_workspace=self._workspace, authorization='request' if save_now else 'capture', turn_id=self._turn_id)", "personal-memory-processing"],
-        ["wrapper", "await self._trace('save_committed', entries=1, outcome='new' if changed else 'unchanged')", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._trace"],
+        ["wrapper", "await self._trace('save_committed', entries=1, outcome='new' if changed else 'unchanged', state=entry.state, authorization='request' if save_now else 'capture')", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._trace"],
         ["wrapper", "await self._changed(saved_memory_id=entry.id, saved_changed=changed)", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._changed"],
         ["wrapper", "await self._reject_save(title, error.code, str(error))", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._reject_save"],
         ["wrapper", "await self._reject_save(title, 'memory_unavailable', 'The memory suggestion could not be saved.')", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._reject_save"]
@@ -5446,7 +5564,7 @@
         ["thread_pool", "await asyncio.to_thread(self._store.inspect, query, self._workspace)", "personal-memory-processing"],
         ["thread_pool", "await asyncio.to_thread(self._store.revisions, related[0][0].id, limit=5)", "personal-memory-processing"],
         ["wrapper", "await self._trace('recall_served', entries=len(memories), characters=len(payload), view=view)", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._trace"],
-        ["thread_pool", "await asyncio.to_thread(self._store.recall, query, self._workspace, session_id=self._session_id, turn_id=self._turn_id, automatic=False, extend_record=True, fallback_query=self._current_user[0] if state.mode == 'manual' and self._current_user else '', defer_delivery=True, alternatives=alternate)", "personal-memory-processing"],
+        ["thread_pool", "await asyncio.to_thread(self._store.recall, query, self._workspace, session_id=self._session_id, turn_id=self._turn_id, automatic=False, extend_record=True, fallback_query=self._current_user[0] if state.mode == 'manual' and self._current_user else '', defer_delivery=True, alternatives=alternate, include_section=include_section)", "personal-memory-processing"],
         ["wrapper", "await self._changed()", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._changed"],
         ["wrapper", "await self._trace('recall_served', entries=len(matches), characters=len(rendered), view='recall')", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._trace"]
       ],
@@ -5455,7 +5573,7 @@
         ["wrapper", "await self._changed(saved_memory_id=saved.id, saved_changed=changed)", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._changed"]
       ],
       "PersonalMemoryRuntime.review_memory": [
-        ["thread_pool", "await asyncio.to_thread(self._store.feedback, memory_id, revision, outcome, session_id=self._session_id, turn_id=self._turn_id, reason=reason, source=source, workspace=self._workspace)", "personal-memory-processing"],
+        ["thread_pool", "await asyncio.to_thread(self._store.feedback, memory_id, revision, outcome, session_id=self._session_id, turn_id=turn_id, reason=reason, source=source, workspace=self._workspace)", "personal-memory-processing"],
         ["wrapper", "await self._changed()", "personal-memory-processing", "chrys.service.personal_memory.runtime.PersonalMemoryRuntime._changed"]
       ],
       "PersonalMemoryRuntime.update_follow_up": [
@@ -5468,7 +5586,7 @@
         ["awaitable", "await preflight(context.result)", "personal-memory-processing"]
       ],
       "_DecisionMiddleware.process.preflight": [
-        ["awaitable", "await self._runtime._confirm_delivery(delivered, withdrawn)", "personal-memory-processing"],
+        ["awaitable", "await self._runtime._confirm_delivery(delivered, withdrawn, sections)", "personal-memory-processing"],
         ["awaitable", "await self._runtime._preflight(response, tools)", "personal-memory-processing"]
       ]
     },
@@ -5476,6 +5594,7 @@
       "PersonalMemorySummary._save": [
         ["thread_pool", "await asyncio.to_thread(self._store.load)", "personal-memory-processing"],
         ["thread_pool", "await asyncio.to_thread(self._store.save, draft, source, candidate=True, authorization='summary')", "personal-memory-processing"],
+        ["awaitable", "await self._bus.publish(PersonalMemoryTrace(kind='save_committed', session_id=self._session_id, opening_item_id=source.item_id, entries=1, outcome='new', state=saved.state, authorization='summary'))", "personal-memory-processing"],
         ["thread_pool", "await asyncio.to_thread(self._store.load)", "personal-memory-processing"],
         ["awaitable", "await self._bus.publish(PersonalMemoryChanged(snapshot=snapshot, session_id=self._session_id, saved_memory_id=saved.id, used_bytes=self._store.used_bytes))", "personal-memory-processing"],
         ["awaitable", "await self._bus.publish(PersonalMemoryChanged(session_id=self._session_id, error='A memory suggestion from compression could not be saved.'))", "personal-memory-processing"]
